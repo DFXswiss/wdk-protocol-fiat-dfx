@@ -14,10 +14,19 @@
 # parallel and a new commit cancels the run of the older one, so a run
 # never waits. Each job has 8 minutes, which keeps every run under the
 # 10 minute rule. Make a slow job faster instead of raising the limit.
+#
+# A push to develop runs the same jobs. The release pull request from
+# develop to main is opened with GITHUB_TOKEN and starts no pull_request
+# run, so its required checks come from this push run on the same commit.
+# Every push has a concurrency group of its own: it neither waits nor is
+# cancelled. A push compares develop with itself in need-module.sh.
 
 name: Module PR CI
 
 on:
+  push:
+    branches:
+      - develop
   pull_request:
     branches:
       - main
@@ -43,8 +52,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: module-pr-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
-  cancel-in-progress: true
+  group: module-pr-${{ github.event_name == 'push' && format('push-{0}', github.sha) || github.event.pull_request.number || inputs.pr_number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   lint:
@@ -58,7 +67,7 @@ jobs:
           persist-credentials: false
       - id: need
         env:
-          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
+          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.event_name == 'push' && github.ref_name || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'
@@ -81,7 +90,7 @@ jobs:
           persist-credentials: false
       - id: need
         env:
-          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
+          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.event_name == 'push' && github.ref_name || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'
@@ -104,7 +113,7 @@ jobs:
           persist-credentials: false
       - id: need
         env:
-          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
+          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.event_name == 'push' && github.ref_name || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'
@@ -127,7 +136,7 @@ jobs:
           persist-credentials: false
       - id: need
         env:
-          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
+          GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.event_name == 'push' && github.ref_name || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'

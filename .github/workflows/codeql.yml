@@ -6,8 +6,11 @@
 # JavaScript and TypeScript analysis starts when those sources exist.
 # Ready does not dispatch this workflow.
 #
-# GitHub-hosted runners only. A new commit or push cancels the older run of
-# the same pull request or branch, so a run never waits. Select CodeQL scope
+# GitHub-hosted runners only. A new commit cancels the older run of the same
+# pull request. Every push has a concurrency group of its own, so it neither
+# waits nor is cancelled: the release pull request from develop to main is
+# opened with GITHUB_TOKEN, starts no pull_request run and takes its CodeQL
+# checks from the push run on the develop commit. Select CodeQL scope
 # (2 minutes) and Analyze (7 minutes) keep every run under the 10 minute rule;
 # both languages analyze without a build (build-mode: none).
 
@@ -34,8 +37,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
-  cancel-in-progress: true
+  group: codeql-${{ github.event_name == 'push' && format('push-{0}', github.sha) || github.event.pull_request.number || inputs.pr_number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   prepare:
