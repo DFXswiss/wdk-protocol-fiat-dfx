@@ -36,7 +36,10 @@ jobs:
   only-develop:
     name: Main only from develop
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    # The longest run so far took 7 s. Auto Release PR dispatches this check
+    # after it waited at most 2 and ran at most 2 minutes: 2 + 2 + 2 = 6,
+    # under the 10 minute rule.
+    timeout-minutes: 2
     steps:
       - name: Reject any head other than this repo's develop
         env:

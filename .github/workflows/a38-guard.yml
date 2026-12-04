@@ -35,13 +35,15 @@ on:
       - CodeQL
     types: [completed]
 
+# No write scope at the workflow level. The guard job below gets the write
+# scopes its guide requires. The rule is "no write token for pull request
+# code": this run, which a fork pull request or its comments can start,
+# runs base-branch code only (pull_request_target, issue_comment), uses the
+# pinned, reviewed agent commit, and never checks out or runs pull request
+# code. cancel-closed-pr-ci.yaml is the other base-branch run with a write
+# scope (actions: write) and never checks out or runs the pull request.
 permissions:
-  contents: write
-  issues: write
-  pull-requests: write
-  statuses: write
-  actions: write
-  checks: read
+  contents: read
 
 concurrency:
   group: a38-guard-${{ github.repository }}-${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)) && 'sweep' || 'event' }}
@@ -51,7 +53,26 @@ jobs:
   guard:
     name: dfx pr guard
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)) && 45 || 10 }}
+    permissions:
+      contents: write
+      issues: write
+      pull-requests: write
+      statuses: write
+      actions: write
+      checks: read
+    # Event runs are started by pull requests, comments and the completion
+    # of PR CI (workflow_run). The event group is shared by the repository,
+    # runs one job and keeps at most one waiting (a newer one replaces it),
+    # so an event run waits at most 3 minutes and runs at most 3 (the
+    # longest run so far took 104 s). The longest chain is a CI workflow of
+    # 3 minutes, then this run waiting 3 behind the guard run in progress
+    # (for example the pull_request_target run of the same commit) and
+    # running 3: 9, under the
+    # 10 minute rule. A held fork run that the guard approves starts at its
+    # approval and is not part of that chain. The sweep is neither a pull
+    # request nor a push run and reconciles every open pull request, so it
+    # keeps the standard's 45 minutes.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)) && 45 || 3 }}
     steps:
       - name: Require a pull request number or an explicit sweep
         if: github.event_name == 'workflow_dispatch'

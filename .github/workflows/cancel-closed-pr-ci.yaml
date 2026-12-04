@@ -14,18 +14,27 @@ on:
   pull_request_target:
     types: [closed]
 
+# No write scope at the workflow level; the job gets what it needs. The rule
+# is "no write token for pull request code": this job runs base-branch code
+# with actions: write, also when a fork pull request is closed, and never
+# checks out or runs the pull request. dfx pr guard is the other such run.
 permissions:
-  actions: write
   contents: read
 
 jobs:
   cancel:
     name: Cancel leftover CI
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    # The longest run so far took 20 s. A cancelled CI run completes and
+    # starts dfx pr guard (workflow_run), which may wait 3 and run 3
+    # minutes: 2 + 3 + 3 = 8, under the 10 minute rule.
+    timeout-minutes: 2
     steps:
       - name: Checkout default branch
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
@@ -33,4 +42,7 @@ jobs:
       - name: Cancel leftover runs for this PR
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: bash scripts/ci-cancel-runs.sh --repo "$GITHUB_REPOSITORY" --pr "${{ github.event.pull_request.number }}" --head-sha "${{ github.event.pull_request.head.sha }}" --base-sha "${{ github.event.pull_request.base.sha }}"
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/ci-cancel-runs.sh --repo "$GITHUB_REPOSITORY" --pr "$PR_NUMBER" --head-sha "$HEAD_SHA" --base-sha "$BASE_SHA"
