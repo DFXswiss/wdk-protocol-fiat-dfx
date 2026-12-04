@@ -11,8 +11,11 @@
 # waits nor is cancelled: the release pull request from develop to main is
 # opened with GITHUB_TOKEN, starts no pull_request run and takes its CodeQL
 # checks from the push run on the develop commit. Select CodeQL scope
-# (2 minutes) and Analyze (7 minutes) keep every run under the 10 minute rule;
-# both languages analyze without a build (build-mode: none).
+# (1 minute) and Analyze (2 minutes) make 3 minutes (the longest run so far
+# took 51 s); both languages analyze without a build (build-mode: none).
+# Its completion starts dfx pr guard (workflow_run), which may wait 3
+# minutes behind one guard run and then runs 3: 3 + 3 + 3 = 9, under the
+# 10 minute rule. Make a slow job faster instead of raising the limit.
 
 name: CodeQL
 
@@ -44,7 +47,7 @@ jobs:
   prepare:
     name: Select CodeQL scope
     runs-on: ubuntu-latest
-    timeout-minutes: 2
+    timeout-minutes: 1
     outputs:
       analyze: ${{ steps.scope.outputs.analyze }}
     steps:
@@ -66,7 +69,7 @@ jobs:
     name: Analyze (${{ matrix.language }})
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 7
+    timeout-minutes: 2
     permissions:
       security-events: write
       packages: read

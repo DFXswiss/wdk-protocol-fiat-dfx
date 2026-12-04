@@ -21,8 +21,10 @@ jobs:
     name: Review
     runs-on: ubuntu-latest
     # A new commit cancels the run of the older one, so a run never waits.
-    # 9 minutes keep every run under the 10 minute rule.
-    timeout-minutes: 9
+    # 3 minutes (the longest run so far took 25 s). Its completion starts
+    # dfx pr guard (workflow_run), which may wait 3 minutes behind one guard
+    # run and then runs 3: 3 + 3 + 3 = 9, under the 10 minute rule.
+    timeout-minutes: 3
     permissions:
       contents: read
       pull-requests: write

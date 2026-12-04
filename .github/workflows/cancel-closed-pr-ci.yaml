@@ -14,15 +14,21 @@ on:
   pull_request_target:
     types: [closed]
 
+# No write scope at the workflow level; the job gets what it needs.
 permissions:
-  actions: write
   contents: read
 
 jobs:
   cancel:
     name: Cancel leftover CI
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    # The longest run so far took 20 s. A cancelled CI run completes and
+    # starts dfx pr guard (workflow_run), which may wait 3 and run 3
+    # minutes: 2 + 3 + 3 = 8, under the 10 minute rule.
+    timeout-minutes: 2
     steps:
       - name: Checkout default branch
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

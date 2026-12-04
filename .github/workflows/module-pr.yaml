@@ -12,7 +12,9 @@
 # Pull requests from forks get no secret: no job reads one, the token is
 # read-only and the checkout keeps no credential. The four jobs run in
 # parallel and a new commit cancels the run of the older one, so a run
-# never waits. Each job has 8 minutes, which keeps every run under the
+# never waits. Each job has 3 minutes (the longest run so far took 32 s).
+# Its completion starts dfx pr guard (workflow_run), which may wait 3
+# minutes behind one guard run and then runs 3: 3 + 3 + 3 = 9, under the
 # 10 minute rule. Make a slow job faster instead of raising the limit.
 #
 # A push to develop runs the same jobs. The release pull request from
@@ -59,7 +61,7 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -82,7 +84,7 @@ jobs:
   types:
     name: Types
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -105,7 +107,7 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -128,7 +130,7 @@ jobs:
   audit:
     name: Audit
     runs-on: ubuntu-latest
-    timeout-minutes: 8
+    timeout-minutes: 3
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

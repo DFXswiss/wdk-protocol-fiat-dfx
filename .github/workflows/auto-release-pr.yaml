@@ -5,15 +5,9 @@ on:
     branches: [develop]
   workflow_dispatch:
 
+# No write scope at the workflow level; the job gets what it needs.
 permissions:
   contents: read
-  # The release pull request is opened by this workflow's own token, so it
-  # stays the Actions bot. pull_request runs are created and wait for a
-  # write user to approve them. pull_request_target is not created at all.
-  # actions: write lets this job dispatch that check. workflow_dispatch is
-  # one of the events this token is allowed to start.
-  pull-requests: write
-  actions: write
 
 concurrency:
   group: auto-release-pr
@@ -23,10 +17,20 @@ jobs:
   create-release-pr:
     name: Create Release PR
     runs-on: ubuntu-latest
-    # The concurrency group keeps one run at a time, so a push may wait for
-    # the run in progress. Waiting plus running must stay under 10 minutes,
-    # so the limit is 4. The job takes well under a minute.
-    timeout-minutes: 4
+    # The release pull request is opened by this workflow's own token, so it
+    # stays the Actions bot. pull_request runs are created and wait for a
+    # write user to approve them. pull_request_target is not created at all.
+    # actions: write lets this job dispatch that check. workflow_dispatch is
+    # one of the events this token is allowed to start.
+    permissions:
+      contents: read
+      pull-requests: write
+      actions: write
+    # The concurrency group keeps one run at a time, so a push may wait 2
+    # minutes for the run in progress and then runs 2 (the longest run so
+    # far took 9 s). The dispatched Main source branch check then runs at
+    # most 2: 2 + 2 + 2 = 6, under the 10 minute rule.
+    timeout-minutes: 2
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
