@@ -14,7 +14,10 @@ on:
   pull_request_target:
     types: [closed]
 
-# No write scope at the workflow level; the job gets what it needs.
+# No write scope at the workflow level; the job gets what it needs. The rule
+# is "no write token for pull request code": this job runs base-branch code
+# with actions: write, also when a fork pull request is closed, and never
+# checks out or runs the pull request. dfx pr guard is the other such run.
 permissions:
   contents: read
 

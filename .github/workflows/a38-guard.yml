@@ -36,10 +36,12 @@ on:
     types: [completed]
 
 # No write scope at the workflow level. The guard job below gets the write
-# scopes its guide requires. It is the one deliberate exception to "no
-# write token in fork pull request runs": it runs from the base branch
-# (pull_request_target, issue_comment), uses the pinned, reviewed agent
-# commit, and never checks out or runs pull request code.
+# scopes its guide requires. The rule is "no write token for pull request
+# code": this run, which a fork pull request or its comments can start,
+# runs base-branch code only (pull_request_target, issue_comment), uses the
+# pinned, reviewed agent commit, and never checks out or runs pull request
+# code. cancel-closed-pr-ci.yaml is the other base-branch run with a write
+# scope (actions: write) and never checks out or runs the pull request.
 permissions:
   contents: read
 
