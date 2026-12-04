@@ -23,12 +23,16 @@ jobs:
   create-release-pr:
     name: Create Release PR
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    # The concurrency group keeps one run at a time, so a push may wait for
+    # the run in progress. Waiting plus running must stay under 10 minutes,
+    # so the limit is 4. The job takes well under a minute.
+    timeout-minutes: 4
     steps:
       - name: Checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Fetch main branch
         run: git fetch origin main

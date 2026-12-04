@@ -51,7 +51,13 @@ jobs:
   guard:
     name: dfx pr guard
     runs-on: ubuntu-latest
-    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)) && 45 || 10 }}
+    # Event runs are started by pull requests, comments and PR CI. The event
+    # group runs one job and keeps at most one waiting, so waiting plus
+    # running must stay under 10 minutes: the limit is 4 (at most 4 waiting
+    # behind one run, plus 4 running). The sweep is neither a pull request
+    # nor a push run and reconciles every open pull request, so it keeps the
+    # standard's 45 minutes.
+    timeout-minutes: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.all_open)) && 45 || 4 }}
     steps:
       - name: Require a pull request number or an explicit sweep
         if: github.event_name == 'workflow_dispatch'

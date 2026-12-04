@@ -15,4 +15,14 @@ The report process is the A38 standard in [DFXswiss/agent docs/a38.md](https://g
 
 CodeQL is a GitHub check, not a local A38 job. It analyzes on pushes to `develop` and `main`, on a pull request into `main`, and on a pull request into `develop` that has the `ci:full` label. A pull request into `develop` without that label records that analysis is not required for that pull request.
 
+The workflows use GitHub-hosted runners only, never self-hosted ones. The time limits keep every run of a pull request, a comment or a push, waiting included, under ten minutes. Make a slow job faster instead of raising its `timeout-minutes`.
+
+- `module-pr.yaml` (the checks Lint, Types, Test and Audit): the four jobs run in parallel with 8 minutes each. A new commit cancels the run of the older one.
+- `pr-review-bot.yml` (Review): 9 minutes. A new commit cancels the run of the older one.
+- `codeql.yml`: Select CodeQL scope 2 minutes, then Analyze 7 minutes. A new commit or push cancels the older run of the same pull request or branch.
+- `a38-guard.yml`: 4 minutes for a pull request, a comment or a finished CI run, so an event that waits for the one run in progress still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes; it is no pull request or push run.
+- `auto-release-pr.yaml` queues behind its own previous run: 4 minutes, so waiting and running end within 8 minutes. `main-from-develop.yml`, `cancel-closed-pr-ci.yaml` and `ci-on-ready.yaml` have one job of 5 minutes and no queue.
+
+Pull requests from forks get no secret: the checks of a pull request read none, their token is read-only, and checkouts keep no credential. Only the Review job may write, to post its comment on a pull request from this repository. The `pull_request_target` workflows never check out the pull request. Nothing is published from a pull request. Every action from outside this repository is pinned to a full commit SHA.
+
 Report vulnerabilities through the private advisory form linked from `SECURITY.md`.

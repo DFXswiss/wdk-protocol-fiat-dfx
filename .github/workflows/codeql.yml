@@ -5,6 +5,11 @@
 # because a skipped required check counts as passing.
 # JavaScript and TypeScript analysis starts when those sources exist.
 # Ready does not dispatch this workflow.
+#
+# GitHub-hosted runners only. A new commit or push cancels the older run of
+# the same pull request or branch, so a run never waits. Select CodeQL scope
+# (2 minutes) and Analyze (7 minutes) keep every run under the 10 minute rule;
+# both languages analyze without a build (build-mode: none).
 
 name: CodeQL
 
@@ -36,7 +41,7 @@ jobs:
   prepare:
     name: Select CodeQL scope
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 2
     outputs:
       analyze: ${{ steps.scope.outputs.analyze }}
     steps:
@@ -58,7 +63,7 @@ jobs:
     name: Analyze (${{ matrix.language }})
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 7
     permissions:
       security-events: write
       packages: read
@@ -77,7 +82,7 @@ jobs:
 
       - name: Checkout repository
         if: needs.prepare.outputs.analyze == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -99,13 +104,13 @@ jobs:
 
       - name: Initialize CodeQL
         if: needs.prepare.outputs.analyze == 'true' && steps.sources.outputs.run == 'true'
-        uses: github/codeql-action/init@v4
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: none
 
       - name: Perform CodeQL Analysis
         if: needs.prepare.outputs.analyze == 'true' && steps.sources.outputs.run == 'true'
-        uses: github/codeql-action/analyze@v4
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:${{ matrix.language }}"

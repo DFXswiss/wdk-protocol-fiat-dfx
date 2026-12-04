@@ -8,6 +8,12 @@
 # that the module is not here yet and succeeds. Removing package.json
 # after it has landed fails the job. A job-level if is not used: a
 # skipped required check would count as passing.
+#
+# Pull requests from forks get no secret: no job reads one, the token is
+# read-only and the checkout keeps no credential. The four jobs run in
+# parallel and a new commit cancels the run of the older one, so a run
+# never waits. Each job has 8 minutes, which keeps every run under the
+# 10 minute rule. Make a slow job faster instead of raising the limit.
 
 name: Module PR CI
 
@@ -44,16 +50,17 @@ jobs:
   lint:
     name: Lint
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: need
         env:
           GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'
         with:
           node-version: '22.22.0'
@@ -66,16 +73,17 @@ jobs:
   types:
     name: Types
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: need
         env:
           GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'
         with:
           node-version: '22.22.0'
@@ -88,16 +96,17 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: need
         env:
           GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'
         with:
           node-version: '22.22.0'
@@ -110,16 +119,17 @@ jobs:
   audit:
     name: Audit
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 8
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
       - id: need
         env:
           GITHUB_BASE_REF: ${{ github.event_name == 'workflow_dispatch' && inputs.base_ref || github.base_ref }}
         run: bash .github/scripts/need-module.sh >> "$GITHUB_OUTPUT"
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         if: steps.need.outputs.module == 'true'
         with:
           node-version: '22.22.0'
