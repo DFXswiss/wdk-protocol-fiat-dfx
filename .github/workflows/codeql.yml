@@ -9,8 +9,9 @@
 # GitHub-hosted runners only. A new commit cancels the older run of the same
 # pull request. Every push has a concurrency group of its own, so it neither
 # waits nor is cancelled: the release pull request from develop to main is
-# opened with GITHUB_TOKEN, starts no pull_request run and takes its CodeQL
-# checks from the push run on the develop commit. Select CodeQL scope
+# opened with GITHUB_TOKEN; GitHub creates no pull_request_target run for it,
+# and its pull_request runs wait for the approval of a person. It therefore
+# takes its CodeQL checks from the push run on the develop commit. Select CodeQL scope
 # (1 minute) and Analyze (2 minutes) make 3 minutes (the longest run so far
 # took 51 s); both languages analyze without a build (build-mode: none).
 # Its completion starts dfx pr guard (workflow_run), which may wait 3

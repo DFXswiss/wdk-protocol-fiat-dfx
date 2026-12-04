@@ -18,8 +18,10 @@
 # 10 minute rule. Make a slow job faster instead of raising the limit.
 #
 # A push to develop runs the same jobs. The release pull request from
-# develop to main is opened with GITHUB_TOKEN and starts no pull_request
-# run, so its required checks come from this push run on the same commit.
+# develop to main is opened with GITHUB_TOKEN: GitHub creates no
+# pull_request_target run for it, and its pull_request runs wait for the
+# approval of a person. Its required checks therefore come from this push
+# run on the same commit.
 # Every push has a concurrency group of its own: it neither waits nor is
 # cancelled. A push compares develop with itself in need-module.sh.
 
