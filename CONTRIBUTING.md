@@ -20,10 +20,10 @@ The workflows use GitHub-hosted runners only, never self-hosted ones. The time l
 - `module-pr.yaml` (the checks Lint, Types, Test and Audit): the four jobs run in parallel with 8 minutes each, on pull requests and on every push to `develop`. A new commit of a pull request cancels the run of the older one; every push has a concurrency group of its own, so it neither waits nor is cancelled.
 - `pr-review-bot.yml` (Review): 9 minutes, on pull requests only. A new commit cancels the run of the older one.
 - `codeql.yml`: Select CodeQL scope 2 minutes, then Analyze 7 minutes. A new commit of a pull request cancels the run of the older one; every push to `develop` or `main` has a concurrency group of its own.
-
-The release pull request from `develop` to `main` is opened by `auto-release-pr.yaml` with `GITHUB_TOKEN`, so GitHub starts no `pull_request` or `pull_request_target` run for it. Its checks come from the runs on the same commit: the push runs of `module-pr.yaml` and `codeql.yml` on `develop`, and `main-from-develop.yml`, which the release workflow dispatches. Review runs only on pull requests and is therefore not a required check for `main`.
 - `a38-guard.yml`: 4 minutes for a pull request, a comment or a finished CI run, so an event that waits for the one run in progress still ends within 8 minutes. The scheduled sweep of all open pull requests may take 45 minutes; it is no pull request or push run.
 - `auto-release-pr.yaml` queues behind its own previous run: 4 minutes, so waiting and running end within 8 minutes. `main-from-develop.yml`, `cancel-closed-pr-ci.yaml` and `ci-on-ready.yaml` have one job of 5 minutes and no queue.
+
+The release pull request from `develop` to `main` is opened by `auto-release-pr.yaml` with `GITHUB_TOKEN`, so GitHub starts no `pull_request` or `pull_request_target` run for it. Its checks come from the runs on the same commit: the push runs of `module-pr.yaml` and `codeql.yml` on `develop`, and `main-from-develop.yml`, which the release workflow dispatches. Review runs only on pull requests and is therefore not a required check for `main`.
 
 Pull requests from forks get no secret: the checks of a pull request read none, their token is read-only, and checkouts keep no credential. Only the Review job may write, to post its comment on a pull request from this repository. The `pull_request_target` workflows never check out the pull request. Nothing is published from a pull request. Every action from outside this repository is pinned to a full commit SHA.
 
