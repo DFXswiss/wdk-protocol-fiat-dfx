@@ -833,7 +833,17 @@ async function readVersion (preflight) {
   } catch {
     fail('version returned no JSON')
   }
-  if (!body || typeof body.commit !== 'string' || body.commit === '') fail('version has no commit')
+  if (body?.upstreams !== undefined) {
+    const backend = body.upstreams && typeof body.upstreams === 'object' && !Array.isArray(body.upstreams)
+      ? body.upstreams.backend
+      : undefined
+    if (!backend || typeof backend !== 'object' || Array.isArray(backend) || backend.status !== 'up' ||
+      typeof backend.commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(backend.commit)) {
+      fail('version has no backend commit')
+    }
+    return backend.commit
+  }
+  if (typeof body?.commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(body.commit)) fail('version has no backend commit')
   return body.commit
 }
 
@@ -1217,6 +1227,26 @@ async function preflight (options) {
       polBalance: ethBalance, activeIban, bundlerHost
     }
   }
+  let assetResponse
+  try {
+    assetResponse = await fetch(`${API}/v1/asset?blockchains=Sepolia`, {
+      redirect: 'error',
+      signal: AbortSignal.timeout(20_000)
+    })
+  } catch {
+    throw new NotRunError('not run: asset list unreachable')
+  }
+  if (!assetResponse.ok) throw new NotRunError('not run: asset list unreachable')
+  let assetList
+  try {
+    assetList = await assetResponse.json()
+  } catch {
+    throw new NotRunError('not run: asset list unreachable')
+  }
+  if (!Array.isArray(assetList)) throw new NotRunError('not run: asset list unreachable')
+  const sellableRows = assetList.filter(row => row?.blockchain === 'Sepolia' && row?.name === asset.symbol)
+  if (sellableRows.length !== 1) throw new NotRunError(`not run: DFX lists no single Sepolia ${asset.symbol}`)
+  if (sellableRows[0].sellable !== true) throw new NotRunError(`not run: DFX does not sell Sepolia ${asset.symbol}`)
   if (asset.symbol === 'USDT') {
     if (usdtBalance < USDT_AMOUNT) throw new NotRunError('not run: account has less than 1 USDT')
     if (ethBalance < ETH_FEE) throw new NotRunError('not run: account has less than 0.0002 ETH')

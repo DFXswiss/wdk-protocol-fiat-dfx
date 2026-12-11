@@ -334,8 +334,18 @@ async function version (preflight = false) {
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new Error(message)
   }
-  if (typeof body?.commit !== 'string' || !body.commit) {
-    const message = '/version has no commit'
+  if (body?.upstreams !== undefined) {
+    const backend = body.upstreams && typeof body.upstreams === 'object' && !Array.isArray(body.upstreams)
+      ? body.upstreams.backend
+      : undefined
+    if (backend && typeof backend === 'object' && !Array.isArray(backend) && backend.status === 'up' &&
+      typeof backend.commit === 'string' && /^[0-9a-f]{7,64}$/i.test(backend.commit)) return backend.commit
+    const message = '/version has no backend commit'
+    if (preflight) throw new NotRunError(`not run: ${message}`)
+    throw new Error(message)
+  }
+  if (typeof body?.commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(body.commit)) {
+    const message = '/version has no backend commit'
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new Error(message)
   }

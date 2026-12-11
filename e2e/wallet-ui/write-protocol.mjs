@@ -437,7 +437,17 @@ async function readBackendCommit () {
   } catch {
     fail('backend-version', 'version returned no JSON')
   }
-  if (!body || typeof body.commit !== 'string' || !HEX_SHA.test(body.commit)) fail('backend-version', 'version has no commit')
+  if (body?.upstreams !== undefined) {
+    const backend = body.upstreams && typeof body.upstreams === 'object' && !Array.isArray(body.upstreams)
+      ? body.upstreams.backend
+      : undefined
+    if (!backend || typeof backend !== 'object' || Array.isArray(backend) || backend.status !== 'up' ||
+      typeof backend.commit !== 'string' || !HEX_SHA.test(backend.commit)) {
+      fail('backend-version', 'version has no backend commit')
+    }
+    return backend.commit
+  }
+  if (typeof body?.commit !== 'string' || !HEX_SHA.test(body.commit)) fail('backend-version', 'version has no backend commit')
   return body.commit
 }
 

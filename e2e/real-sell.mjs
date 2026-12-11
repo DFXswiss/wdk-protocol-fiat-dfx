@@ -487,12 +487,24 @@ async function readVersion (preflight) {
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new Error(message)
   }
-  if (!body || typeof body.commit !== 'string' || body.commit === '') {
-    const message = 'https://dev.api.dfx.swiss/version has no commit'
+  let version = body
+  if (body?.upstreams !== undefined) {
+    const backend = body.upstreams && typeof body.upstreams === 'object' && !Array.isArray(body.upstreams)
+      ? body.upstreams.backend
+      : undefined
+    if (!backend || typeof backend !== 'object' || Array.isArray(backend) || backend.status !== 'up' ||
+      typeof backend.commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(backend.commit)) {
+      const message = 'https://dev.api.dfx.swiss/version has no backend commit'
+      if (preflight) throw new NotRunError(`not run: ${message}`)
+      throw new Error(message)
+    }
+    version = backend
+  } else if (typeof body?.commit !== 'string' || !/^[0-9a-f]{7,64}$/i.test(body.commit)) {
+    const message = 'https://dev.api.dfx.swiss/version has no backend commit'
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new Error(message)
   }
-  return { commit: body.commit, startedAt: body.startedAt == null ? '' : String(body.startedAt) }
+  return { commit: version.commit, startedAt: version.startedAt == null ? '' : String(version.startedAt) }
 }
 
 function releaseLocks (onError) {
