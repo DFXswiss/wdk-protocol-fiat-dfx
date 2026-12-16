@@ -8,8 +8,8 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
-  chmodSync, closeSync, constants, fchmodSync, lstatSync, mkdirSync,
-  openSync, readFileSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync
+  chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync,
+  openSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -30,6 +30,10 @@ const TX_HASH = /^0x[0-9a-fA-F]{64}$/
 const BASE_UNITS = /^(0|[1-9][0-9]*)$/
 const EXTERNAL_ID = /^[A-Za-z0-9._:-]{1,256}$/
 const FILE_NAME = /^[A-Za-z0-9._-]+$/
+const MAX_BUNDLE_BYTES = 64 * 1024 * 1024
+const HERMES_MAGIC = Buffer.from([0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f])
+const WORKLET_ID_PREFIX = Buffer.from('"id":"', 'utf16le')
+const WORKLET_TIMESTAMP_PREFIX = Buffer.from('// Generated at: ', 'utf16le')
 const BEFEHL = [
   'node wallet-ui/run-sale.mjs --target production-polygon --buy --fiat-cents <cents> --seed-file <seed file> --udid <simulator> --send --confirm --follow <minutes> --screenshots <dir> --record <file>',
   'node wallet-ui/run-sale.mjs --target production-polygon --amount <USDT> --seed-file <seed file> --udid <simulator> --send --confirm --follow <minutes> --screenshots <dir> --record <file>'
@@ -132,7 +136,9 @@ function parseArgs (argv) {
     ['--purchase-record', 'purchaseRecord'],
     ['--purchase-screenshots', 'purchaseScreenshots'],
     ['--sale-record', 'saleRecord'],
-    ['--sale-screenshots', 'saleScreenshots']
+    ['--sale-screenshots', 'saleScreenshots'],
+    ['--purchase-bundle', 'purchaseBundle'],
+    ['--sale-bundle', 'saleBundle']
   ])
   const seen = new Set()
   for (let i = 0; i < argv.length; i++) {
@@ -144,8 +150,16 @@ function parseArgs (argv) {
     if (!value || value.startsWith('--')) fail('usage', `Missing value for ${name}`)
     options[valued.get(name)] = value
   }
-  for (const name of valued.keys()) {
+  for (const name of [
+    '--purchase-record',
+    '--purchase-screenshots',
+    '--sale-record',
+    '--sale-screenshots'
+  ]) {
     if (!seen.has(name)) fail('usage', `Required argument missing: ${name}`)
+  }
+  if (seen.has('--purchase-bundle') !== seen.has('--sale-bundle')) {
+    fail('usage', 'both --purchase-bundle and --sale-bundle are required together')
   }
   return options
 }
@@ -464,7 +478,6 @@ function assertShared (purchase, sale) {
   if (purchase.account !== sale.account) fail('identity', 'accounts differ')
   if (purchase.starterCommit !== sale.starterCommit) fail('identity', 'starter commits differ')
   if (purchase.patchSha256 !== sale.patchSha256) fail('identity', 'patch digests differ')
-  if (purchase.mainJsbundleSha256 !== sale.mainJsbundleSha256) fail('identity', 'bundle digests differ')
   if (purchase.backendCommitStart !== purchase.backendCommitEnd) fail('backend-version', 'purchase backend commit changed during the run')
   if (sale.backendCommitStart !== sale.backendCommitEnd) fail('backend-version', 'sale backend commit changed during the run')
   if (sale.backendCommitStart !== purchase.backendCommitEnd) fail('backend-version', 'backend commit differs between the purchase and the sale')
@@ -488,6 +501,178 @@ function assertHeads (purchase, sale) {
   if (changedPaths.length === 0 || offendingPath !== undefined) {
     const detail = offendingPath === undefined ? '' : `: ${offendingPath}`
     fail('module-head', `files the purchase run executes changed between the purchase head and the sale head${detail}`)
+  }
+}
+
+function readBundle (path, label) {
+  let stat
+  try {
+    stat = lstatSync(path)
+  } catch {
+    fail('bundle', `${label} bundle cannot be read`)
+  }
+  if (!stat.isFile() || stat.isSymbolicLink()) fail('bundle', `${label} bundle is not a regular file`)
+  if (stat.size > MAX_BUNDLE_BYTES) fail('bundle', `${label} bundle exceeds 64 MiB`)
+  return readBundleBytes(path, label)
+}
+
+function readBundleBytes (path, label) {
+  let fd
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    const stat = fstatSync(fd)
+    if (!stat.isFile()) fail('bundle', `${label} bundle is not a regular file`)
+    if (stat.size > MAX_BUNDLE_BYTES) fail('bundle', `${label} bundle exceeds 64 MiB`)
+    const bytes = Buffer.alloc(MAX_BUNDLE_BYTES + 1)
+    let length = 0
+    while (length < bytes.length) {
+      const read = readSync(fd, bytes, length, bytes.length - length, null)
+      if (read === 0) break
+      length += read
+    }
+    if (length > MAX_BUNDLE_BYTES) fail('bundle', `${label} bundle exceeds 64 MiB`)
+    return bytes.subarray(0, length)
+  } catch (error) {
+    if (error instanceof CheckError) throw error
+    fail('bundle', `${label} bundle cannot be read`)
+  } finally {
+    if (fd !== undefined) closeSync(fd)
+  }
+}
+
+function utf16CodeUnit (bytes, offset) {
+  if (offset + 1 >= bytes.length || bytes[offset + 1] !== 0) return undefined
+  return bytes[offset]
+}
+
+function findWorkletIds (bytes) {
+  const matches = []
+  let offset = 0
+  while ((offset = bytes.indexOf(WORKLET_ID_PREFIX, offset)) !== -1) {
+    const valueStart = offset + WORKLET_ID_PREFIX.length
+    const valueEnd = valueStart + (64 * 2)
+    let valid = valueEnd + 1 < bytes.length
+    for (let i = 0; valid && i < 64; i++) {
+      const code = utf16CodeUnit(bytes, valueStart + (i * 2))
+      valid = (code >= 0x30 && code <= 0x39) || (code >= 0x61 && code <= 0x66)
+    }
+    valid = valid && utf16CodeUnit(bytes, valueEnd) === 0x22
+    if (valid) matches.push({ offset, valueStart, valueEnd })
+    offset++
+  }
+  return matches
+}
+
+function findWorkletTimestamps (bytes) {
+  const matches = []
+  const punctuation = new Map([
+    [4, 0x2d],
+    [7, 0x2d],
+    [10, 0x54],
+    [13, 0x3a],
+    [16, 0x3a],
+    [19, 0x2e],
+    [23, 0x5a]
+  ])
+  let offset = 0
+  while ((offset = bytes.indexOf(WORKLET_TIMESTAMP_PREFIX, offset)) !== -1) {
+    const valueStart = offset + WORKLET_TIMESTAMP_PREFIX.length
+    const valueEnd = valueStart + (24 * 2)
+    let valid = valueEnd <= bytes.length
+    for (let i = 0; valid && i < 24; i++) {
+      const code = utf16CodeUnit(bytes, valueStart + (i * 2))
+      valid = punctuation.has(i)
+        ? code === punctuation.get(i)
+        : code >= 0x30 && code <= 0x39
+    }
+    if (valid) matches.push({ offset, valueStart, valueEnd })
+    offset++
+  }
+  return matches
+}
+
+function assertBundleShape (bytes, label) {
+  if (bytes.length < 52) fail('bundle', `${label} bundle is too short`)
+  if (!bytes.subarray(0, HERMES_MAGIC.length).equals(HERMES_MAGIC)) {
+    fail('bundle', `${label} bundle is not Hermes bytecode`)
+  }
+  const footerStart = bytes.length - 20
+  const expectedFooter = createHash('sha1').update(bytes.subarray(0, footerStart)).digest()
+  if (!bytes.subarray(footerStart).equals(expectedFooter)) fail('bundle', `${label} bundle footer is invalid`)
+  const ids = findWorkletIds(bytes)
+  if (ids.length !== 1) fail('bundle', `${label} bundle has ${ids.length} worklet manifest ids`)
+  const timestamps = findWorkletTimestamps(bytes)
+  if (timestamps.length !== 1) fail('bundle', `${label} bundle has ${timestamps.length} worklet build timestamps`)
+  return {
+    version: bytes.readUInt32LE(8),
+    id: ids[0],
+    timestamp: timestamps[0]
+  }
+}
+
+function assertBundles (options, purchase, sale) {
+  if (purchase.mainJsbundleSha256 === sale.mainJsbundleSha256) {
+    if (options.purchaseBundle !== undefined) {
+      fail('usage', 'bundle files are only accepted when the bundle digests differ')
+    }
+    return { comparison: 'equal digest' }
+  }
+  if (purchase.moduleHead === sale.moduleHead) fail('identity', 'bundle digests differ')
+  if (options.purchaseBundle === undefined) {
+    fail('identity', 'bundle digests differ; pass --purchase-bundle and --sale-bundle')
+  }
+
+  const purchaseBytes = readBundle(options.purchaseBundle, 'purchase')
+  const saleBytes = readBundle(options.saleBundle, 'sale')
+  const purchaseBundleSha256 = sha256(purchaseBytes)
+  const saleBundleSha256 = sha256(saleBytes)
+  if (purchaseBundleSha256 !== purchase.mainJsbundleSha256) {
+    fail('identity', 'purchase bundle does not match its record')
+  }
+  if (saleBundleSha256 !== sale.mainJsbundleSha256) {
+    fail('identity', 'sale bundle does not match its record')
+  }
+  if (purchaseBytes.length !== saleBytes.length) fail('bundle', 'bundle lengths differ')
+
+  const purchaseShape = assertBundleShape(purchaseBytes, 'purchase')
+  const saleShape = assertBundleShape(saleBytes, 'sale')
+  if (purchaseShape.version !== saleShape.version) fail('bundle', 'Hermes versions differ')
+  if (purchaseShape.id.offset !== saleShape.id.offset || purchaseShape.timestamp.offset !== saleShape.timestamp.offset) {
+    fail('bundle', 'bundle field offsets differ')
+  }
+
+  const masks = [
+    [12, 32],
+    [purchaseBytes.length - 20, purchaseBytes.length],
+    [purchaseShape.id.valueStart, purchaseShape.id.valueEnd],
+    [purchaseShape.timestamp.valueStart, purchaseShape.timestamp.valueEnd]
+  ].sort((left, right) => left[0] - right[0])
+  for (let i = 1; i < masks.length; i++) {
+    if (masks[i][0] < masks[i - 1][1]) fail('bundle', 'bundle fields overlap')
+  }
+
+  let differingBytes = 0
+  let maskIndex = 0
+  for (let i = 0; i < purchaseBytes.length; i++) {
+    while (maskIndex < masks.length && i >= masks[maskIndex][1]) maskIndex++
+    if (purchaseBytes[i] === saleBytes[i]) continue
+    differingBytes++
+    if (maskIndex >= masks.length || i < masks[maskIndex][0]) {
+      fail('bundle', 'bundles differ outside the four build-time fields')
+    }
+  }
+
+  return {
+    comparison: 'equal outside four build-time fields',
+    purchaseBundleSha256,
+    saleBundleSha256,
+    differingBytes,
+    masked: [
+      'hermes source hash (bytes 12-31, not recomputed)',
+      'hermes footer (last 20 bytes, SHA-1 of the preceding bytes, verified)',
+      'worklet manifest id (64 hex, not recomputed)',
+      'worklet build timestamp'
+    ]
   }
 }
 
@@ -920,7 +1105,7 @@ function protocolPath () {
   return isAbsolute(listed) ? listed : resolve(repoRoot, listed)
 }
 
-function writeOutputs (dirs, purchase, sale, shots, from) {
+function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
   const headDir = join(repoRoot, 'e2e', 'wallet-ui', 'out', 'evidence', sale.moduleHead)
   const purchaseDir = join(headDir, 'purchase')
   const saleDir = join(headDir, 'sale')
@@ -942,6 +1127,9 @@ function writeOutputs (dirs, purchase, sale, shots, from) {
     art: 'echt',
     head: sale.moduleHead,
     purchase_head: purchase.moduleHead,
+    bundle: bundle.comparison === 'equal digest'
+      ? { ...bundle, sha256: purchase.mainJsbundleSha256 }
+      : bundle,
     frontend_sha: purchase.starterCommit,
     backend_sha: purchase.backendCommitStart,
     backend_sha_ende: sale.backendCommitEnd,
@@ -1020,6 +1208,7 @@ async function main () {
   const sale = assertSale(readRecord(options.saleRecord, 'sale'))
   assertShared(purchase, sale)
   assertHeads(purchase, sale)
+  const bundle = assertBundles(options, purchase, sale)
   assertTree(sale.moduleHead)
   assertPatch(purchase.patchSha256)
   await assertBackend(purchase.backendCommitStart)
@@ -1028,7 +1217,7 @@ async function main () {
   const from = await assertChain(purchase, sale)
   assertTree(sale.moduleHead)
   await assertBackend(sale.backendCommitEnd)
-  const written = writeOutputs(options, purchase, sale, shots, from)
+  const written = writeOutputs(options, purchase, sale, bundle, shots, from)
   console.log(`run protocol written: ${written}`)
 }
 

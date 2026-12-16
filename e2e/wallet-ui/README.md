@@ -129,10 +129,13 @@ From `e2e/`:
 
 ```sh
 node wallet-ui/write-protocol.mjs --purchase-record <file> --purchase-screenshots <dir> \
-  --sale-record <file> --sale-screenshots <dir>
+  --sale-record <file> --sale-screenshots <dir> \
+  [--purchase-bundle <file> --sale-bundle <file>]
 ```
 
 The script reads the one-line records of a passing production purchase and a passing production sale. Both must have passed on a clean tree with the same account, starter build and backend commit. The sale head must be `HEAD`. The purchase must have finished before the sale. The purchase USDT balance after must be the sale USDT balance before. The purchase may come from an earlier head only if it is a full commit id and an ancestor of the sale head. Only the sell flows, `write-protocol.mjs` and this README may have changed since, with renames counted on both sides. The purchase run does not execute those files. The protocol records the sale and purchase heads as `head` and `purchase_head`. The sale must be one paymaster-sponsored confirmation, with an unchanged POL balance, booked to `PayoutInProgress` or `Completed`. The purchase must be `Completed`. The record holds `moduleStatus.byExternalId` and `moduleStatus.byUid`, each USDT / EUR / `completed`, and the writer requires both. The writer refuses rehearsal records. It re-reads `https://api.dfx.swiss/version` and the two Polygon receipts, and it checks each screenshot's file type, PNG signature and SHA-256. Any mismatch prints the check name and exits 1 with nothing written. The script does not sign in and does not send a transaction.
+
+The bundle digests must be equal. When the purchase comes from an earlier head, they may differ because the WDK worklet bundler writes the build time into every build. The writer then needs `--purchase-bundle` and `--sale-bundle` and checks each file against its record. It requires the files to be byte-equal except for the Hermes source hash, the Hermes footer, the worklet manifest id and the build timestamp. The footer is verified as SHA-1 of the preceding bytes. The source hash and worklet id are not recomputed. The protocol records the comparison as `bundle`. Bundle files are not copied.
 
 On success it copies the screenshots to `e2e/wallet-ui/out/evidence/<sale head>/purchase/` and `.../sale/` (mode `0700`; refused if that directory exists) and writes `echter-lauf.json` version 2 to the path from `git rev-parse --git-path echter-lauf.json` (mode `0600`; refused if the file exists).
 
