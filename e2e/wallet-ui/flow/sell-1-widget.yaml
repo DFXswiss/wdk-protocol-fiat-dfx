@@ -77,9 +77,11 @@ appId: io.tether.wdk.starter.reactnative
     centerElement: true
 # The full deposit address is not in the hierarchy. The copy icon sits
 # to the right of the shortened address and copies the full address.
+# The header's menu button also lies to the right of the address and has a similar size, so the tap is limited to elements below Payment Information.
 - waitForAnimationToEnd
 - tapOn:
     rightOf: "0x[a-fA-F0-9]{9}\\.\\.\\.[a-fA-F0-9]{10}"
+    below: "Payment Information"
     width: 21
     height: 21
     tolerance: 6
