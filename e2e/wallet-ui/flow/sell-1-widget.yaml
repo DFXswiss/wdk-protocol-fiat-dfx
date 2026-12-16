@@ -62,10 +62,15 @@ appId: io.tether.wdk.starter.reactnative
 - inputText: ${IBAN}
 # Enter submits the bank form. There is no separate ADD BANK ACCOUNT tap.
 - pressKey: Enter
-- extendedWaitUntil:
-    visible: "Payment Information"
+# The DFX announcement banner can push the section below the screen, so the flow scrolls to it and then back to the payout account.
+- scrollUntilVisible:
+    element: "Payment Information"
+    direction: DOWN
     timeout: 120000
-- assertVisible: ${IBAN_PATTERN}
+- scrollUntilVisible:
+    element: "${IBAN_PATTERN}"
+    direction: UP
+    timeout: 30000
 - scrollUntilVisible:
     element: "Blockchain"
     direction: DOWN

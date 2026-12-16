@@ -69,10 +69,15 @@ appId: io.tether.wdk.starter.reactnative
       - waitForAnimationToEnd
       - tapOn: "${MAESTRO_IBAN_PATTERN}"
 - assertVisible: "${MAESTRO_IBAN_PATTERN}"
-- extendedWaitUntil:
-    visible: "Payment Information"
+# The DFX announcement banner can push the section below the screen, so the flow scrolls to it and then back to the payout account.
+- scrollUntilVisible:
+    element: "Payment Information"
+    direction: DOWN
     timeout: 120000
-- assertVisible: "${MAESTRO_IBAN_PATTERN}"
+- scrollUntilVisible:
+    element: "${MAESTRO_IBAN_PATTERN}"
+    direction: UP
+    timeout: 30000
 - scrollUntilVisible:
     element: "Blockchain"
     direction: DOWN

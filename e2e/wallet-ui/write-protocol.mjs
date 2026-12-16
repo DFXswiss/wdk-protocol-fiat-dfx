@@ -34,6 +34,16 @@ const BEFEHL = [
   'node wallet-ui/run-sale.mjs --target production-polygon --buy --fiat-cents <cents> --seed-file <seed file> --udid <simulator> --send --confirm --follow <minutes> --screenshots <dir> --record <file>',
   'node wallet-ui/run-sale.mjs --target production-polygon --amount <USDT> --seed-file <seed file> --udid <simulator> --send --confirm --follow <minutes> --screenshots <dir> --record <file>'
 ].join(' && ')
+// The purchase run executes run-sale.mjs, build.sh, starter.patch, the module under src/,
+// flow/buy-1-widget.yaml and flow/cleanup.yaml; none of those may differ.
+const CARRY_OVER_PATHS = Object.freeze([
+  'e2e/wallet-ui/flow/sell-1-widget-saved-iban.yaml',
+  'e2e/wallet-ui/flow/sell-1-widget.yaml',
+  'e2e/wallet-ui/flow/sell-2-send.yaml',
+  'e2e/wallet-ui/flow/sell-2-reject.yaml',
+  'e2e/wallet-ui/write-protocol.mjs',
+  'e2e/wallet-ui/README.md'
+])
 
 class CheckError extends Error {
   constructor (check, message) {
@@ -58,6 +68,44 @@ function git (args) {
   } catch (error) {
     if (error instanceof CheckError) throw error
     fail('git', 'git failed')
+  }
+}
+
+function gitIsAncestor (ancestor, descendant) {
+  try {
+    execFileSync('git', ['merge-base', '--is-ancestor', ancestor, descendant], {
+      cwd: repoRoot,
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+    return true
+  } catch (error) {
+    if (error?.status === 1) return false
+    fail('module-head', 'git could not compare the module heads')
+  }
+}
+
+function gitResolvePurchaseHead (head) {
+  try {
+    return execFileSync('git', ['rev-parse', '--verify', '--quiet', `${head}^{commit}`], {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    }).trim()
+  } catch (error) {
+    if (error?.status === 1) fail('module-head', 'purchase head is not a full commit id')
+    fail('module-head', 'git could not resolve the purchase head')
+  }
+}
+
+function gitModuleHeadRaw (args, message) {
+  try {
+    return execFileSync('git', args, {
+      cwd: repoRoot,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'pipe']
+    })
+  } catch {
+    fail('module-head', message)
   }
 }
 
@@ -413,7 +461,6 @@ function assertSale (record) {
 }
 
 function assertShared (purchase, sale) {
-  if (purchase.moduleHead !== sale.moduleHead) fail('module-head', 'module heads differ')
   if (purchase.account !== sale.account) fail('identity', 'accounts differ')
   if (purchase.starterCommit !== sale.starterCommit) fail('identity', 'starter commits differ')
   if (purchase.patchSha256 !== sale.patchSha256) fail('identity', 'patch digests differ')
@@ -421,6 +468,27 @@ function assertShared (purchase, sale) {
   if (purchase.backendCommitStart !== purchase.backendCommitEnd) fail('backend-version', 'purchase backend commit changed during the run')
   if (sale.backendCommitStart !== sale.backendCommitEnd) fail('backend-version', 'sale backend commit changed during the run')
   if (sale.backendCommitStart !== purchase.backendCommitEnd) fail('backend-version', 'backend commit differs between the purchase and the sale')
+}
+
+function assertHeads (purchase, sale) {
+  if (purchase.moduleHead === sale.moduleHead) return
+  const purchaseCommit = gitResolvePurchaseHead(purchase.moduleHead)
+  if (purchase.moduleHead !== purchaseCommit) {
+    fail('module-head', 'purchase head is not a full commit id')
+  }
+  if (!gitIsAncestor(purchase.moduleHead, sale.moduleHead)) {
+    fail('module-head', 'purchase head is not an ancestor of the sale head')
+  }
+  const changedPaths = gitModuleHeadRaw(
+    ['diff', '--no-renames', '--name-only', '-z', purchase.moduleHead, sale.moduleHead],
+    'git could not list files changed between the module heads'
+  ).split('\0')
+  if (changedPaths.at(-1) === '') changedPaths.pop()
+  const offendingPath = changedPaths.find(path => !CARRY_OVER_PATHS.includes(path))
+  if (changedPaths.length === 0 || offendingPath !== undefined) {
+    const detail = offendingPath === undefined ? '' : `: ${offendingPath}`
+    fail('module-head', `files the purchase run executes changed between the purchase head and the sale head${detail}`)
+  }
 }
 
 async function readBackendCommit () {
@@ -853,7 +921,7 @@ function protocolPath () {
 }
 
 function writeOutputs (dirs, purchase, sale, shots, from) {
-  const headDir = join(repoRoot, 'e2e', 'wallet-ui', 'out', 'evidence', purchase.moduleHead)
+  const headDir = join(repoRoot, 'e2e', 'wallet-ui', 'out', 'evidence', sale.moduleHead)
   const purchaseDir = join(headDir, 'purchase')
   const saleDir = join(headDir, 'sale')
   const destination = protocolPath()
@@ -872,7 +940,8 @@ function writeOutputs (dirs, purchase, sale, shots, from) {
   const protocol = {
     version: 2,
     art: 'echt',
-    head: purchase.moduleHead,
+    head: sale.moduleHead,
+    purchase_head: purchase.moduleHead,
     frontend_sha: purchase.starterCommit,
     backend_sha: purchase.backendCommitStart,
     backend_sha_ende: sale.backendCommitEnd,
@@ -950,13 +1019,14 @@ async function main () {
   const purchase = assertPurchase(readRecord(options.purchaseRecord, 'purchase'))
   const sale = assertSale(readRecord(options.saleRecord, 'sale'))
   assertShared(purchase, sale)
-  assertTree(purchase.moduleHead)
+  assertHeads(purchase, sale)
+  assertTree(sale.moduleHead)
   assertPatch(purchase.patchSha256)
   await assertBackend(purchase.backendCommitStart)
   assertOrder(purchase, sale)
   const shots = assertShots(options, purchase, sale)
   const from = await assertChain(purchase, sale)
-  assertTree(purchase.moduleHead)
+  assertTree(sale.moduleHead)
   await assertBackend(sale.backendCommitEnd)
   const written = writeOutputs(options, purchase, sale, shots, from)
   console.log(`run protocol written: ${written}`)
