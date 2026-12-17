@@ -71,12 +71,18 @@ export class DummyFirstSignature extends DummySmartAccount {
   }
 }
 
-export function localFetch (url, init) {
+export async function localFetch (url, init) {
   const target = new URL(url)
   if (target.origin !== 'https://dev.api.dfx.swiss') throw new Error(`Unexpected API origin: ${target.origin}`)
   const origin = process.env.DFX_INTEGRATION_ORIGIN
   if (!origin || !/^http:\/\/127\.0\.0\.1:\d+$/.test(origin)) throw new Error('Missing local DFX server; use test:integration')
-  return globalThis.fetch(`${origin}${target.pathname}${target.search}`, { ...init, redirect: 'error' })
+  const response = await globalThis.fetch(`${origin}${target.pathname}${target.search}`, init)
+  // The replay fetch supplies the response for the requested sandbox URL.
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers
+  })
 }
 
 export const LOCAL_CONFIG = { ...CONFIG, fetch: localFetch }

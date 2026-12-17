@@ -34,10 +34,7 @@ const MAX_BUNDLE_BYTES = 64 * 1024 * 1024
 const HERMES_MAGIC = Buffer.from([0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f])
 const WORKLET_ID_PREFIX = Buffer.from('"id":"', 'utf16le')
 const WORKLET_TIMESTAMP_PREFIX = Buffer.from('// Generated at: ', 'utf16le')
-const BEFEHL = [
-  'node wallet-ui/run-sale.mjs --target production-polygon --buy --fiat-cents <cents> --seed-file <seed file> --udid <simulator> --send --confirm --follow <minutes> --screenshots <dir> --record <file>',
-  'node wallet-ui/run-sale.mjs --target production-polygon --amount <USDT> --seed-file <seed file> --udid <simulator> --send --confirm --follow <minutes> --screenshots <dir> --record <file>'
-].join(' && ')
+const WALLET_INTERFACE = 'wdk-starter-react-native in the iOS simulator, driven by Maestro'
 // The purchase run executes run-sale.mjs, build.sh, starter.patch, the module under src/,
 // flow/buy-1-widget.yaml and flow/cleanup.yaml; none of those may differ.
 const CARRY_OVER_PATHS = Object.freeze([
@@ -197,7 +194,49 @@ function assertPass (record, mode) {
   if (record.result !== 'pass') fail('result', `${mode} result is not pass`)
   if (record.mode !== mode) fail('mode', `${mode} mode is wrong`)
   if (record.dirty !== false) fail('dirty', `${mode} record is not a clean tree`)
+  if (record.walletInterface !== WALLET_INTERFACE) fail('identity', `${mode} wallet interface does not match the patched starter`)
   if (record.maestroStepRetries !== 0) fail('maestro-retries', `${mode} maestroStepRetries is not 0`)
+}
+
+function recordedCommand (args, mode) {
+  if (!Array.isArray(args)) fail('command', 'record has no argument list')
+  const switches = new Set(['--buy', '--send', '--confirm'])
+  const privateValues = new Map([
+    ['--seed-file', '<seed file>'], ['--record', '<file>'], ['--screenshots', '<dir>'], ['--rpc', '<url>']
+  ])
+  const publicValues = new Map([
+    ['--target', /^production-polygon$/], ['--asset', /^usdt$/i], ['--udid', /^[a-f0-9-]{36}$/i],
+    ['--follow', /^\d+$/], ['--fiat-cents', /^\d+$/], ['--amount', /^\d+(?:\.\d+)?$/]
+  ])
+  const clean = []
+  const seen = new Set()
+  for (let i = 0; i < args.length; i++) {
+    const flag = args[i]
+    if (seen.has(flag)) fail('command', 'recorded argument is duplicated')
+    seen.add(flag)
+    if (switches.has(flag)) {
+      clean.push(flag)
+      continue
+    }
+    const value = args[++i]
+    if (typeof value !== 'string' || /[\r\n]/.test(value)) fail('command', 'recorded argument is malformed')
+    if (privateValues.has(flag)) clean.push(flag, privateValues.get(flag))
+    else if (publicValues.get(flag)?.test(value)) clean.push(flag, value)
+    else fail('command', 'recorded argument is not recognized')
+  }
+  const required = ['--target', '--send', '--confirm', '--seed-file', '--udid', '--follow', '--screenshots', '--record']
+  if (mode === 'purchase') required.push('--buy', '--fiat-cents')
+  else required.push('--amount')
+  if (required.some(flag => !seen.has(flag)) || (mode === 'purchase' ? seen.has('--amount') : seen.has('--buy') || seen.has('--fiat-cents'))) {
+    fail('command', 'recorded arguments do not match the run mode')
+  }
+  return `node wallet-ui/run-sale.mjs ${clean.join(' ')}`
+}
+
+function assertBackendHash (value, hash, field) {
+  if (typeof value !== 'string' || value.toLowerCase() !== hash.toLowerCase()) {
+    fail('backend', `${field} does not match the transaction hash`)
+  }
 }
 
 function requireHex (value, pattern, check, message) {
@@ -360,6 +399,7 @@ function assertPurchase (record) {
   if (!Number.isSafeInteger(record.rpcReadRetries) || record.rpcReadRetries < 0) fail('purchase', 'rpcReadRetries is not a count')
   const backend = record.backend
   if (!backend || typeof backend !== 'object' || Array.isArray(backend)) fail('purchase', 'backend is missing')
+  assertBackendHash(backend.outputTxId, hash, 'outputTxId')
   if (backend.state !== 'Completed') fail('purchase', 'backend state is not Completed')
   if (backend.outputAsset !== 'USDT') fail('purchase', 'outputAsset is not USDT')
   if (typeof backend.outputAmount !== 'number' || !Number.isFinite(backend.outputAmount) || !(backend.outputAmount > 0)) {
@@ -410,6 +450,10 @@ function assertPurchase (record) {
     usdt,
     id: plainId(backend.id, 'purchase'),
     uid: uidText(backend.uid, 'purchase'),
+    outputTxId: backend.outputTxId,
+    command: recordedCommand(record.command, 'purchase'),
+    stepRetries: record.maestroStepRetries,
+    readRetries: record.rpcReadRetries,
     screenshots: record.screenshots
   }
 }
@@ -435,6 +479,8 @@ function assertSale (record) {
   if (record.walletConfirmations !== 1) fail('sale', 'walletConfirmations is not 1')
   const backend = record.backend
   if (!backend || typeof backend !== 'object' || Array.isArray(backend)) fail('sale', 'backend is missing')
+  assertBackendHash(backend.inputTxId, hash, 'inputTxId')
+  if (!Number.isSafeInteger(record.rpcReadRetries) || record.rpcReadRetries < 0) fail('sale', 'rpcReadRetries is not a count')
   if (backend.state !== 'PayoutInProgress' && backend.state !== 'Completed') {
     fail('sale', 'backend state is not PayoutInProgress or Completed')
   }
@@ -470,6 +516,10 @@ function assertSale (record) {
     state: backend.state,
     id: plainId(backend.id, 'sale'),
     uid: uidText(backend.uid, 'sale'),
+    inputTxId: backend.inputTxId,
+    command: recordedCommand(record.command, 'sale'),
+    stepRetries: record.maestroStepRetries,
+    readRetries: record.rpcReadRetries,
     screenshots: record.screenshots
   }
 }
@@ -949,7 +999,7 @@ function assertSaleTransfer (receipt, sale) {
   const eventTopic = event.topicHash.toLowerCase()
   const userOpHash = sale.userOperationHash.toLowerCase()
   const entryPoint = getAddress(ENTRY_POINT)
-  const opLogs = logs.filter(log => {
+  const events = logs.filter(log => {
     if (!log || typeof log !== 'object') return false
     let address
     try {
@@ -958,9 +1008,9 @@ function assertSaleTransfer (receipt, sale) {
       return false
     }
     const topic0 = typeof log.topics?.[0] === 'string' ? log.topics[0].toLowerCase() : ''
-    const topic1 = typeof log.topics?.[1] === 'string' ? log.topics[1].toLowerCase() : ''
-    return address === entryPoint && topic0 === eventTopic && topic1 === userOpHash
+    return address === entryPoint && topic0 === eventTopic
   })
+  const opLogs = events.filter(log => String(log.topics?.[1] ?? '').toLowerCase() === userOpHash)
   if (opLogs.length !== 1) fail('chain', `found ${opLogs.length} UserOperationEvent logs for the user operation`)
   let decoded
   try {
@@ -989,7 +1039,21 @@ function assertSaleTransfer (receipt, sale) {
   if (sender !== sale.account) fail('chain', 'UserOperationEvent sender is not the account')
   if (paymaster !== sale.paymaster) fail('chain', 'UserOperationEvent paymaster does not match the record')
   if (paymaster === sale.account) fail('chain', 'UserOperationEvent paymaster is the account')
-  const transfers = logs.filter(log => isUsdtTransfer(log) && addressFromTopic(log.topics?.[1]) === sale.account)
+  const end = hexQuantity(opLogs[0].logIndex)
+  if (end === null) fail('chain', 'UserOperationEvent has no log index')
+  let start = -1n
+  for (const log of events) {
+    const index = hexQuantity(log.logIndex)
+    if (index === null) fail('chain', 'UserOperationEvent has no log index')
+    if (index < end && index > start) start = index
+  }
+  const operationTransfers = logs.filter(log => {
+    if (!isUsdtTransfer(log)) return false
+    const index = hexQuantity(log.logIndex)
+    if (index === null) fail('chain', 'USDT Transfer has no log index')
+    return index > start && index < end
+  })
+  const transfers = operationTransfers.filter(log => addressFromTopic(log.topics?.[1]) === sale.account)
   if (transfers.length !== 1) fail('chain', `found ${transfers.length} USDT transfers from the account`)
   const to = addressFromTopic(transfers[0].topics?.[2])
   const value = hexQuantity(transfers[0].data)
@@ -999,7 +1063,7 @@ function assertSaleTransfer (receipt, sale) {
   if (to === sale.account) fail('chain', 'USDT transfer recipient is the account')
   if (to !== sale.depositAddress) fail('chain', 'USDT transfer recipient is not the deposit address')
   if (value !== sold) fail('chain', 'USDT transfer value does not match the sold balance')
-  const touching = usdtLogsTouching(logs, sale.account)
+  const touching = usdtLogsTouching(operationTransfers, sale.account)
   if (touching.some(item => item.to === sale.account)) fail('chain', 'sale has a USDT transfer to the account')
   assertSignedUsdtNet(touching, sale.account, BigInt(sale.usdt.after) - BigInt(sale.usdt.before))
 }
@@ -1010,6 +1074,12 @@ async function assertChain (purchase, sale) {
   assertPurchaseTransfer(purchaseReceipt, purchase)
   const saleReceipt = await readReceipt(sale.hash)
   const saleFrom = assertReceiptStatus(saleReceipt, sale)
+  const purchaseIndex = hexQuantity(purchaseReceipt.transactionIndex)
+  const saleIndex = hexQuantity(saleReceipt.transactionIndex)
+  if (purchaseIndex === null || saleIndex === null || !(purchase.block < sale.block ||
+    (purchase.block === sale.block && purchaseIndex < saleIndex))) {
+    fail('order', 'purchase does not precede the sale on chain')
+  }
   assertSaleTransfer(saleReceipt, sale)
   return { purchaseFrom, saleFrom }
 }
@@ -1133,7 +1203,7 @@ function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
     frontend_sha: purchase.starterCommit,
     backend_sha: purchase.backendCommitStart,
     backend_sha_ende: sale.backendCommitEnd,
-    befehl: BEFEHL,
+    befehl: [purchase.command, sale.command].join(' && '),
     chain_id: 137,
     lokal: false,
     vertraege: { USDT },
@@ -1146,7 +1216,8 @@ function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
     erkennung: 'selbst',
     gemockt: [],
     dirty: false,
-    wiederholungen: 0,
+    wiederholungen: purchase.stepRetries + sale.stepRetries,
+    lese_wiederholungen: { kauf: purchase.readRetries, verkauf: sale.readRetries },
     schalter: [],
     txs: [
       {
@@ -1176,11 +1247,11 @@ function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
     backend_beleg: {
       endpoint: 'GET /v1/transaction',
       antwort: {
-        verkauf: { id: sale.id, uid: sale.uid, inputTxId: sale.hash, state: sale.state },
+        verkauf: { id: sale.id, uid: sale.uid, inputTxId: sale.inputTxId, state: sale.state },
         kauf: {
           id: purchase.id,
           uid: purchase.uid,
-          outputTxId: purchase.hash,
+          outputTxId: purchase.outputTxId,
           state: 'Completed',
           externalTransactionId: purchase.externalId
         }

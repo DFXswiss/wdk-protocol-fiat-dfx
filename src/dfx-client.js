@@ -39,15 +39,19 @@ export default class DfxClient {
     try {
       let response
       let text
+      let redirected
       try {
-        response = await this._fetch.call(globalThis, `${this._base}${path}`, { method, headers, body, signal: controller.signal })
-        text = await response.text()
+        response = await this._fetch.call(globalThis, `${this._base}${path}`, { method, headers, body, signal: controller.signal, redirect: 'error' })
+        redirected = response.redirected === true ||
+          (typeof response.url === 'string' && response.url !== '' && new URL(response.url).origin !== new URL(this._base).origin)
+        if (!redirected) text = await response.text()
       } catch (cause) {
         throw new ProviderError(controller.signal.aborted ? 'DFX request timed out' : 'DFX network request failed', {
           reason: controller.signal.aborted ? ProviderErrorReason.REQUEST_TIMEOUT : ProviderErrorReason.NETWORK_ERROR,
           cause
         })
       }
+      if (redirected) throw new ProviderError('DFX network request failed', { reason: ProviderErrorReason.NETWORK_ERROR })
       let data
       try {
         data = parseNumbers(text)

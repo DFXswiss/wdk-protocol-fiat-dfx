@@ -12,7 +12,6 @@ import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync, writeSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
@@ -23,6 +22,8 @@ import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import { AbiCoder, Contract, JsonRpcProvider, formatUnits, getAddress, id, isAddress, parseUnits, zeroPadValue } from 'ethers'
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../src/constants.js'
+import { numberText, parseNumbers } from '../src/json.js'
+import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
 
 const require = createRequire(import.meta.url)
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -52,7 +53,8 @@ class UsageError extends Error {}
 class NotRunError extends Error {}
 
 const secrets = []
-const state = { lockHeld: false, lockDir: '', accountLockDir: '', provider: null, browser: null, out: null, receiptBlock: 0, retries: 0, explorerReloads: 0, chainId: 0n, asset: null }
+const transactionAmounts = new WeakMap()
+const state = { lockHeld: false, lockDir: '', accountLocks: [], provider: null, browser: null, out: null, receiptBlock: 0, retries: 0, explorerReloads: 0, chainId: 0n, asset: null }
 
 function redact (value) {
   let text = String(value ?? 'Unknown error')
@@ -94,16 +96,16 @@ function compact (value) {
   return String(value ?? '').replace(/[\s\u00a0]/g, '')
 }
 
-function units (base, decimals) {
-  return Number(formatUnits(base, decimals))
+function amountInUnits (value, decimals) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  const text = String(value)
+  const match = /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(text)
+  if (!match || (match[2]?.length ?? 0) > decimals) return null
+  return parseUnits(text, decimals)
 }
 
 function amountIsSale (actual, base, decimals) {
-  if (typeof actual === 'number') return Number.isFinite(actual) && actual === units(base, decimals)
-  if (typeof actual === 'string' && actual.trim() !== '' && Number.isFinite(Number(actual))) {
-    return Number(actual) === units(base, decimals)
-  }
-  return false
+  return amountInUnits(actual, decimals) === base
 }
 
 function currencyCode (currency) {
@@ -206,7 +208,7 @@ function parseArgs (args) {
     if (name === '--send' || name === '--confirm') {
       if (seen.has(name)) throw new UsageError(`Duplicate argument: ${name}`)
       seen.add(name)
-      options[name === '--send' ? 'send' : 'confirm'] = true
+      options[name.slice(2)] = true
     } else if (valued.has(name)) {
       if (seen.has(name)) throw new UsageError(`Duplicate argument: ${name}`)
       seen.add(name)
@@ -249,7 +251,7 @@ function prepareScreenshots (dir) {
   }
 }
 
-async function screenshot (page, tools, asset, number, step, widget = false, tx, reloads, keep = []) {
+async function screenshot (page, tools, asset, number, step, widget = false, tx, reloads, keep = [], matchesState) {
   if (!tools.screenshots) return
   const ibans = tools.ibans.map(iban => compact(iban).toUpperCase())
   const found = await page.evaluate(({ values, keep }) => {
@@ -335,6 +337,7 @@ async function screenshot (page, tools, asset, number, step, widget = false, tx,
     mask: [page.locator('[data-iban-mask="true"]'), page.locator('input[name="iban"]')],
     maskColor: '#000000'
   })
+  if (matchesState && !await matchesState()) return
   const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex')
   const name = step === 'booking' ? 'booking' : tx ? 'explorer' : step
   const shot = { step: name, file: basename(filePath), sha256, ...(tx ? { hash: tx } : {}) }
@@ -508,11 +511,8 @@ async function readVersion (preflight) {
 }
 
 function releaseLocks (onError) {
-  if (state.accountLockDir) {
-    try {
-      rmdirSync(state.accountLockDir)
-      state.accountLockDir = ''
-    } catch (error) { onError(error) }
+  while (state.accountLocks.length) {
+    try { state.accountLocks.pop()() } catch (error) { onError(error) }
   }
   if (state.lockHeld) {
     try {
@@ -531,19 +531,15 @@ function installSignalHandlers () {
   process.once('SIGTERM', () => onSignal('SIGTERM'))
 }
 
-function takeLock (dir, account = false) {
+function takeLock (dir) {
   try {
     mkdirSync(dir)
   } catch (error) {
-    if (account) throw new NotRunError(`not run: cannot acquire account lock (${error.code || 'failed'})`)
     if (error.code === 'EEXIST') throw new Error('wallet locked')
     throw new Error(`cannot create lock (${error.code || 'failed'})`)
   }
-  if (account) state.accountLockDir = dir
-  else {
-    state.lockHeld = true
-    state.lockDir = dir
-  }
+  state.lockHeld = true
+  state.lockDir = dir
 }
 
 async function openOut (path, seedFile) {
@@ -600,6 +596,30 @@ function assertSellUrl (sellUrl, ext) {
   return session
 }
 
+async function readSellAssetId (session, asset) {
+  let catalog
+  try {
+    const response = await fetch(`${API}/v1/asset?blockchains=Sepolia`, {
+      headers: { authorization: `Bearer ${session}`, accept: 'application/json' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000)
+    })
+    if (!response.ok) throw new Error()
+    catalog = parseNumbers(await response.text())
+  } catch {
+    throw new Error('DFX Sepolia asset catalog could not be read')
+  }
+  if (!Array.isArray(catalog)) throw new Error('DFX Sepolia asset catalog is not a list')
+  const matches = catalog.filter(row => row?.name === asset && row.blockchain === 'Sepolia' && row.sellable === true)
+  if (matches.length !== 1) throw new Error(`Expected one sellable Sepolia ${asset} in the DFX asset catalog`)
+  const rawId = matches[0].id
+  const assetId = numberText(rawId)
+  if (typeof rawId !== 'object' || typeof assetId !== 'string' || !/^[1-9]\d*$/.test(assetId)) {
+    throw new Error(`DFX Sepolia ${asset} has an invalid asset ID`)
+  }
+  return assetId
+}
+
 async function clickExactText (page, expected, timeoutMs, absentMessage) {
   const deadline = Date.now() + timeoutMs
   let lastCount = 0
@@ -636,8 +656,14 @@ function paymentCandidate (capture, ext, iban, spec) {
   const request = capture.request
   if (!request || request.externalTransactionId !== ext) return false
   if (compact(request.iban) !== compact(iban)) return false
-  if (!amountIsSale(request.amount, spec.amount, spec.decimals)) return false
-  if (!amountIsSale(capture.body.amount, spec.amount, spec.decimals)) return false
+  const asset = capture.body.asset
+  if (asset?.name !== spec.asset || asset.blockchain !== 'Sepolia' ||
+    typeof asset.id !== 'number' || capture.assetId !== spec.assetId || numberText(request.asset?.id) !== spec.assetId) return false
+  if ((request.asset.name !== undefined && request.asset.name !== spec.asset) ||
+    (request.asset.blockchain !== undefined && request.asset.blockchain !== 'Sepolia') ||
+    (request.blockchain !== undefined && request.blockchain !== 'Sepolia')) return false
+  if (!amountIsSale(numberText(request.amount), spec.amount, spec.decimals)) return false
+  if (!amountIsSale(capture.amount, spec.amount, spec.decimals)) return false
   return true
 }
 
@@ -672,8 +698,10 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
     const task = (async () => {
       const bodyText = await response.text()
       let body
+      let exact
       try {
         body = JSON.parse(bodyText)
+        exact = parseNumbers(bodyText)
       } catch {
         captures.push({ captureError: 'response body is not JSON' })
         return
@@ -684,7 +712,7 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
       }
       let request
       try {
-        request = response.request().postDataJSON()
+        request = parseNumbers(response.request().postData() ?? 'null')
       } catch {
         captures.push({ captureError: 'request body is not JSON' })
         return
@@ -693,7 +721,7 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
         captures.push({ captureError: 'request body is missing or not a JSON object' })
         return
       }
-      captures.push({ status: response.status(), request, body })
+      captures.push({ status: response.status(), request, body, amount: numberText(exact.amount), assetId: numberText(exact.asset?.id) })
     })().catch(error => captures.push({ captureError: error.message }))
     pending.add(task)
     task.finally(() => pending.delete(task))
@@ -822,6 +850,7 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
     if (confirmedKey !== acceptedKey || !visible) {
       throw new Error('paymentInfos changed after the address was taken')
     }
+    if (facts.currency !== 'EUR') throw new Error('Confirmed paymentInfos currency is not EUR')
     return facts
   } finally {
     await Promise.allSettled([...pending])
@@ -934,6 +963,18 @@ function assertAfter (spec, before, after, gasCost) {
   }
 }
 
+async function readTransactionList (response) {
+  const text = await response.text()
+  const rows = JSON.parse(text)
+  if (!Array.isArray(rows)) throw new Error('GET /v1/transaction did not return a list')
+  const exact = parseNumbers(text)
+  // Keep the original record fields and types in evidence while checking the exact wire amounts.
+  for (const [index, row] of rows.entries()) {
+    if (row && typeof row === 'object') transactionAmounts.set(row, exact[index])
+  }
+  return rows
+}
+
 async function findTransaction (session, hash) {
   const deadline = Date.now() + BACKEND_TIMEOUT_MS
   let lastError = null
@@ -946,8 +987,7 @@ async function findTransaction (session, hash) {
         headers: { authorization: `Bearer ${session}` }
       })
       if (!response.ok) throw new Error(`GET /v1/transaction HTTP ${response.status}`)
-      const body = await response.json()
-      if (!Array.isArray(body)) throw new Error('GET /v1/transaction did not return a list')
+      const body = await readTransactionList(response)
       hits = body.filter(entry => String(entry?.inputTxId ?? '').toLowerCase() === hash.toLowerCase())
       if (hits.length <= 1) {
         const found = hits[0]
@@ -969,8 +1009,8 @@ async function findTransaction (session, hash) {
 function assertBackend (entry, spec, ext) {
   if (entry.type !== 'Sell') throw new Error(`Backend type is ${entry.type}; expected Sell`)
   if (entry.inputAsset !== spec.asset) throw new Error(`Backend inputAsset is ${entry.inputAsset}; expected ${spec.asset}`)
-  if (Number(entry.inputAmount) !== units(spec.amount, spec.decimals)) {
-    throw new Error(`Backend inputAmount is ${entry.inputAmount}; expected ${units(spec.amount, spec.decimals)}`)
+  if (!amountIsSale(numberText(transactionAmounts.get(entry)?.inputAmount), spec.amount, spec.decimals)) {
+    throw new Error(`Backend inputAmount does not match ${formatUnits(spec.amount, spec.decimals)}`)
   }
   if (entry.externalTransactionId !== ext) throw new Error('Backend externalTransactionId does not match')
   if (typeof entry.uid !== 'string' || entry.uid === '') throw new Error('Backend uid is missing')
@@ -988,20 +1028,9 @@ function assertBackend (entry, spec, ext) {
   }
 }
 
-// quoteSell and sell pass fiatCurrency EUR. A sale amount is rounded to 2 decimal places; the exact amount is not checked.
-function finiteAmount (value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
-  if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value)) {
-    const amount = Number(value)
-    return Number.isFinite(amount) ? amount : undefined
-  }
-  return undefined
-}
-
 function assertSellPayout (entry) {
-  const amount = finiteAmount(entry.outputAmount)
-  if (amount === undefined) throw new Error('Backend outputAmount is not a finite number')
-  if (!(amount > 0)) throw new Error('Backend outputAmount is not greater than 0')
+  const amount = amountInUnits(numberText(transactionAmounts.get(entry)?.outputAmount), 2)
+  if (amount === null || amount <= 0n) throw new Error('Backend outputAmount is not a positive EUR amount with at most two decimal places')
   if (entry.outputAsset !== 'EUR') throw new Error(`Backend outputAsset is ${entry.outputAsset}; expected EUR`)
 }
 
@@ -1026,33 +1055,53 @@ async function followTransaction (tools, session, hash, spec, ext, uid, currency
     if (FAILED_STATES.has(entry.state) || entry.state === 'ReturnPending') throw new Error(`Backend reached failed state ${entry.state}`)
     if (entry.state === 'PayoutInProgress' || entry.state === 'Completed') {
       assertSellPayout(entry)
-      const expected = entry.state === 'Completed' ? 'completed' : 'in_progress'
-      for (const [label, detail] of [
-        ['externalTransactionId', await tools.fiat.getTransactionDetail(ext, { idType: 'externalTransactionId' })],
-        ['uid', await tools.fiat.getTransactionDetail(uid)]
-      ]) {
-        const checked = assertDetail(detail, spec, currency, label)
-        if (checked.status !== expected) throw new Error(`Module ${label} status is ${checked.status}; expected ${expected}`)
-      }
-      return entry
+      return await assertBookedModuleStatus(tools, session, hash, spec, ext, currency, entry)
     }
     if (Date.now() + 30_000 > deadline) throw new Error('Follow timed out before payout')
     await delay(30_000)
-    const response = await fetch(`${API}/v1/transaction`, {
-      redirect: 'error',
-      signal: AbortSignal.timeout(Math.min(20_000, Math.max(1, deadline - Date.now()))),
-      headers: { authorization: `Bearer ${session}` }
-    })
-    if (!response.ok) throw new Error(`GET /v1/transaction HTTP ${response.status}`)
-    const body = await response.json()
-    if (!Array.isArray(body)) throw new Error('GET /v1/transaction did not return a list')
-    const hits = body.filter(item => String(item?.inputTxId ?? '').toLowerCase() === hash.toLowerCase())
-    if (hits.length > 1) throw new Error(`Follow found ${hits.length} rows for this inputTxId`)
-    entry = hits[0]
-    if (!entry) throw new Error('Follow transaction disappeared')
+    entry = await readFollowTransaction(session, hash, Math.min(20_000, Math.max(1, deadline - Date.now())))
     const checked = assertBackend(entry, spec, ext)
     if (checked.uid !== uid) throw new Error('Follow transaction uid changed')
   }
+}
+
+async function readFollowTransaction (session, hash, timeout) {
+  const response = await fetch(`${API}/v1/transaction`, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeout),
+    headers: { authorization: `Bearer ${session}` }
+  })
+  if (!response.ok) throw new Error(`GET /v1/transaction HTTP ${response.status}`)
+  const body = await readTransactionList(response)
+  const hits = body.filter(item => String(item?.inputTxId ?? '').toLowerCase() === hash.toLowerCase())
+  if (hits.length !== 1) throw new Error(`Follow found ${hits.length} rows for this inputTxId`)
+  return hits[0]
+}
+
+async function refreshCompletedSale (session, hash, spec, ext, entry) {
+  const current = await readFollowTransaction(session, hash, 20_000)
+  const checked = assertBackend(current, spec, ext)
+  if (entry.state !== 'PayoutInProgress' || checked.state !== 'Completed' || checked.uid !== entry.uid || checked.id !== entry.id) {
+    throw new Error('Backend did not confirm the same sale advancing to Completed')
+  }
+  assertSellPayout(current)
+  return current
+}
+
+async function assertBookedModuleStatus (tools, session, hash, spec, ext, currency, entry) {
+  const readStatuses = async () => [
+    assertDetail(await tools.fiat.getTransactionDetail(ext, { idType: 'externalTransactionId' }), spec, currency, 'externalTransactionId').status,
+    assertDetail(await tools.fiat.getTransactionDetail(entry.uid), spec, currency, 'uid').status
+  ]
+  let statuses = await readStatuses()
+  if (entry.state === 'PayoutInProgress' && statuses.includes('completed')) {
+    if (statuses[0] === 'completed' && statuses[1] !== 'completed') throw new Error('Module status regressed between detail lookups')
+    entry = await refreshCompletedSale(session, hash, spec, ext, entry)
+    if (statuses.includes('in_progress')) statuses = await readStatuses()
+  }
+  const expected = entry.state === 'Completed' ? 'completed' : 'in_progress'
+  if (statuses.some(status => status !== expected)) throw new Error(`Module status does not match the backend sale state ${entry.state}`)
+  return entry
 }
 
 function assertRecordPath (path, seedFile, outPath) {
@@ -1217,10 +1266,10 @@ async function fundSafe (eoa, safe, cases, provider, usdt, evidence, tools) {
   emit({ step: 'funding-balances', asset: null, ok: true, usdt: tokenBalance, eth: ethBalance, deployed: false })
 }
 
-async function checkSafePrefund (account, recipient, cases) {
+async function checkSafePrefund (account, cases) {
   let prefund = 0n
   try {
-    for (const spec of cases) {
+    for (const { spec, payment: { depositAddress: recipient } } of cases) {
       const quote = spec.asset === 'USDT'
         ? await account.quoteTransfer({ token: USDT, recipient, amount: spec.amount })
         : await account.quoteSendTransaction({ to: recipient, value: spec.amount })
@@ -1235,7 +1284,7 @@ async function checkSafePrefund (account, recipient, cases) {
   }
 }
 
-async function runCase (spec, tools, evidence) {
+async function prepareCase (spec, tools, evidence) {
   state.asset = spec.asset
   tools.caseShots = []
   const ext = `wdk-real-sell-${tools.runId}-${tools.kind}-${spec.asset}`
@@ -1246,6 +1295,7 @@ async function runCase (spec, tools, evidence) {
       fiatCurrency: 'EUR',
       cryptoAmount: spec.amount
     })
+    if (quote.cryptoAmount !== spec.amount || quote.fiatAmount <= 0n) throw new Error('DFX sell quote does not match the selected amount')
     emit({ step, asset: spec.asset, ok: true, ...quoteFields(quote) })
 
     step = 'sellUrl'
@@ -1275,7 +1325,8 @@ async function runCase (spec, tools, evidence) {
     }
 
     step = 'paymentInfos'
-    const payment = await openSell(tools.browser, sold.sellUrl, tools.iban, ext, spec, tools.first, tools)
+    const paymentSpec = { ...spec, assetId: await readSellAssetId(session, spec.asset) }
+    const payment = await openSell(tools.browser, sold.sellUrl, tools.iban, ext, paymentSpec, tools.first, tools)
     emit({
       step,
       asset: spec.asset,
@@ -1284,9 +1335,19 @@ async function runCase (spec, tools, evidence) {
       depositAddress: payment.depositAddress,
       currency: payment.currency
     })
-    if (!tools.send) return
+    return { spec: paymentSpec, ext, session, payment, caseShots: tools.caseShots }
+  } catch (error) {
+    emit({ step, asset: spec.asset, ok: false, error: redact(error?.message ?? error) })
+    throw error
+  }
+}
 
-    step = 'balances-before'
+async function runCase ({ spec, ext, session, payment, caseShots }, tools, evidence) {
+  if (!tools.send) return
+  state.asset = spec.asset
+  tools.caseShots = caseShots
+  let step = 'balances-before'
+  try {
     const currentBlock = await tools.provider.getBlockNumber()
     if (!Number.isSafeInteger(currentBlock)) throw new Error('eth_blockNumber was not a safe integer')
     const beforeBlock = Math.max(currentBlock, state.receiptBlock)
@@ -1383,29 +1444,49 @@ async function runCase (spec, tools, evidence) {
     const uidDetail = assertDetail(byUid, spec, payment.currency, 'uid')
     emit({ step, asset: spec.asset, ok: true, externalTransactionId: externalDetail, uid: uidDetail })
     step = 'follow'
-    const finalEntry = await followTransaction(tools, session, hash, spec, ext, trimmed.uid, payment.currency, found)
-    const status = finalEntry.state
+    let finalEntry = await followTransaction(tools, session, hash, spec, ext, trimmed.uid, payment.currency, found)
     step = 'booking'
     const context = await tools.browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } })
     try {
       const page = await context.newPage()
       await page.goto(`${APP}/tx/${encodeURIComponent(trimmed.uid)}?session=${encodeURIComponent(session)}&lang=en`)
-      try {
-        await page.waitForFunction(({ id, inputTx, stateText }) => {
-          const lines = (globalThis.document.body?.innerText || '').split('\n').map(line => line.trim()).filter(Boolean)
-          const matches = (label, value, lowercase = false) => {
-            const indexes = lines.flatMap((line, index) => line === label ? [index] : [])
-            if (indexes.length !== 1) return false
-            const next = lines[indexes[0] + 1]
-            return lowercase ? next?.toLowerCase() === value : next === value
-          }
-          return matches('ID', id) && matches('Type', 'Sell') && matches('State', stateText) && matches('Input TX', inputTx, true)
-        }, { id: String(trimmed.id), inputTx: (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase(), stateText: status === 'Completed' ? 'Completed' : 'Payout in progress' }, { timeout: 60_000 })
-      } catch (error) {
-        if (error.name !== 'TimeoutError') throw error
-        throw new Error('Booking page did not show id, hash and state within 60 seconds')
+      const inputTx = (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
+      const waitForState = async () => {
+        try {
+          const handle = await page.waitForFunction(({ id, inputTx, states }) => {
+            const lines = (globalThis.document.body?.innerText || '').split('\n').map(line => line.trim()).filter(Boolean)
+            const matches = (label, value, lowercase = false) => {
+              const indexes = lines.flatMap((line, index) => line === label ? [index] : [])
+              if (indexes.length !== 1) return false
+              const next = lines[indexes[0] + 1]
+              return lowercase ? next?.toLowerCase() === value : next === value
+            }
+            return matches('ID', id) && matches('Type', 'Sell') && matches('Input TX', inputTx, true) &&
+              states.find(state => matches('State', state))
+          }, { id: String(trimmed.id), inputTx, states: finalEntry.state === 'Completed' ? ['Completed'] : ['Payout in progress', 'Completed'] }, { timeout: 60_000 })
+          return await handle.jsonValue()
+        } catch (error) {
+          if (error.name !== 'TimeoutError') throw error
+          throw new Error('Booking page did not show id, hash and state within 60 seconds')
+        }
       }
-      tools.caseShots.push(await screenshot(page, tools, spec.asset, '04', 'booking', true, hash, undefined, [String(trimmed.id), 'Sell', status === 'Completed' ? 'Completed' : 'Payout in progress', (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()]))
+      let shown = await waitForState()
+      while (true) {
+        if (shown === 'Completed' && finalEntry.state === 'PayoutInProgress') {
+          finalEntry = await refreshCompletedSale(session, hash, spec, ext, finalEntry)
+          await assertBookedModuleStatus(tools, session, hash, spec, ext, payment.currency, finalEntry)
+        }
+        let current = shown
+        const shot = await screenshot(page, tools, spec.asset, '04', 'booking', true, hash, undefined, [String(trimmed.id), 'Sell', shown, inputTx], async () => {
+          current = await waitForState()
+          return current === shown
+        })
+        if (current === shown) {
+          tools.caseShots.push(shot)
+          break
+        }
+        shown = current
+      }
     } finally {
       await context.close()
     }
@@ -1420,7 +1501,7 @@ async function runCase (spec, tools, evidence) {
       depositBalanceAfter: depositCurrent.toString(),
       backendRecordAtDetection: structuredClone(found),
       backendRecordFinal: structuredClone(finalEntry),
-      booking: { state: status, uid: trimmed.uid }
+      booking: { state: finalEntry.state, uid: trimmed.uid }
     }
     if (tools.caseShots.length) sell.screenshots = tools.caseShots
     evidence.txs.push(sell)
@@ -1493,7 +1574,9 @@ async function main () {
     .registerProtocol('sepolia', 'dfx', DfxProtocol, { environment: 'sandbox', network: 'sepolia' })
   const account = await wdk.getAccount('sepolia', 0)
   const accountAddress = getAddress(await account.getAddress())
-  if (options.send) takeLock(join(tmpdir(), `wdk-real-sell-${accountAddress.toLowerCase()}.lock`), true)
+  if (options.send) {
+    state.accountLocks.push(await acquireAccountLock({ chainId, account: accountAddress, script: 'real-sell.mjs' }))
+  }
   const fiat = account.getFiatProtocol('dfx')
   if (!(fiat instanceof DfxProtocol)) throw new Error('getFiatProtocol(\'dfx\') did not return the DFX module')
   const usdt = new Contract(USDT, ERC20_ABI, state.provider)
@@ -1510,6 +1593,9 @@ async function main () {
       .registerProtocol('sepolia', 'dfx', DfxProtocol, { environment: 'sandbox', network: 'sepolia' })
     smartAccount = await smartWdk.getAccount('sepolia', smartIndex)
     smartAddress = getAddress(await smartAccount.getAddress())
+    if (options.send) {
+      state.accountLocks.push(await acquireAccountLock({ chainId, account: smartAddress, script: 'real-sell.mjs' }))
+    }
     smartFiat = smartAccount.getFiatProtocol('dfx')
     if (!(smartFiat instanceof DfxProtocol)) throw new Error('Safe DFX module is missing')
     if ((await state.provider.getCode(smartAddress)) !== '0x') throw new Error(`Safe ${smartAddress} already has code`)
@@ -1541,21 +1627,29 @@ async function main () {
   emit({ step: 'ready', asset: null, ok: true, runId, address: accountAddress, send: options.send })
   const evidence = { txs: [], widgetOrigin: '' }
   const tools = { runId, fiat, account, accountAddress, iban, ibans: [iban, smartIban], provider: state.provider, usdt, browser: state.browser, send: options.send, kind: 'eoa', first: true, screenshots: options.screenshots, explorer: options.explorer, follow: options.follow, evidence }
+  const eoaCases = []
   if (useEoa) for (const spec of cases) {
-    await runCase(spec, tools, evidence)
+    eoaCases.push(await prepareCase(spec, tools, evidence))
     tools.first = false
   }
+  const smartCases = []
+  const smartTools = { ...tools, kind: 'smart', account: smartAccount, accountAddress: smartAddress, fiat: smartFiat, iban: smartIban, first: true }
+  if (useSmart) {
+    state.account = 'smart'
+    for (const spec of cases) {
+      smartCases.push(await prepareCase(spec, smartTools, evidence))
+      smartTools.first = false
+    }
+  }
+  state.account = 'eoa'
+  for (const prepared of eoaCases) await runCase(prepared, tools, evidence)
   if (useSmart) {
     state.account = 'smart'
     if (options.send) {
       await fundSafe(account, smartAddress, cases, state.provider, usdt, evidence, { ...tools, kind: 'smart' })
-      await checkSafePrefund(smartAccount, accountAddress, cases)
+      await checkSafePrefund(smartAccount, smartCases)
     }
-    const smartTools = { ...tools, kind: 'smart', account: smartAccount, accountAddress: smartAddress, fiat: smartFiat, iban: smartIban, first: true }
-    for (const spec of cases) {
-      await runCase(spec, smartTools, evidence)
-      smartTools.first = false
-    }
+    for (const prepared of smartCases) await runCase(prepared, smartTools, evidence)
   }
 
   const finished = await readVersion(false)
@@ -1600,9 +1694,9 @@ try {
   await main()
 } catch (error) {
   const message = redact(error?.message ?? error)
-  const code = error instanceof UsageError ? 2 : error instanceof NotRunError ? 3 : 1
+  const code = error instanceof UsageError ? 2 : error instanceof NotRunError || error instanceof AccountLockError ? 3 : 1
   try { emit({ step: 'error', ok: false, error: message, exitCode: code }) } catch { process.stdout.write(JSON.stringify({ step: 'error', error: 'Output failed', exitCode: code }) + '\n') }
-  console.error(`real-sell failed: ${message}`)
+  if (!(error instanceof AccountLockError)) console.error(`real-sell failed: ${message}`)
   process.exitCode = code
 } finally {
   if (state.browser) await state.browser.close().catch(() => {})

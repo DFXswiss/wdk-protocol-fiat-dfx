@@ -10,6 +10,7 @@ import DfxClient from './dfx-client.js'
 import { normalizeSignature, recoverEvmAddress, safeMessageTypedData } from './signature.js'
 import { erc6492SafeSignature } from './safe.js'
 import { decimal, displayAmount, divideAmounts, minorUnits, positiveAmount, unexpected } from './amounts.js'
+import { numberText } from './json.js'
 import { BLOCKCHAINS, ERC6492_NETWORKS, EVM_BLOCKCHAINS, EVM_CHAIN_IDS, FAILED_STATES, FIAT_DECIMALS, INPUT_ERRORS, MAX_ASSET_DECIMALS, MAX_TIMEOUT_MS, NATIVE_DECIMALS, SIGN_IN_CHALLENGE, SIGN_IN_CHALLENGE_PREFIX } from './constants.js'
 
 /** @typedef {import('@tetherto/wdk-wallet').IWalletAccount} IWalletAccount */
@@ -186,7 +187,18 @@ function catalogRow (row, kind) {
 }
 
 function transactionCode (rows, kind, id, name, blockchain) {
-  const byId = id == null ? undefined : rows.find(row => row?.id === identifier(id))
+  const canonicalId = id == null ? undefined : identifier(id)
+  const idMatches = canonicalId === undefined
+    ? []
+    : rows.filter(row => {
+      try {
+        return identifier(row?.id) === canonicalId
+      } catch {
+        return false
+      }
+    })
+  if (idMatches.length > 1) throw unexpected('Ambiguous transaction asset metadata')
+  const [byId] = idMatches
   if (byId) {
     catalogRow(byId, kind)
     if ((name != null && byId.name !== name && byId.uniqueName !== name) ||
@@ -672,7 +684,7 @@ export default class DfxProtocol extends FiatProtocol {
     if (quote.isValid === false) {
       const error = quote.errors?.[0]
       const code = error?.error ?? quote.error
-      const limit = source ? error?.limit : error?.limitTarget
+      const limit = numberText(source ? error?.limit : error?.limitTarget)
       const message = code ? `DFX quote rejected: ${code}${limit == null ? '' : ` (limit: ${limit})`}` : 'Invalid DFX quote without an error code'
       if (INPUT_ERRORS.has(code)) throw new ValueError(message)
       throw unexpected(message)

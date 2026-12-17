@@ -135,8 +135,10 @@ for an 18-decimal asset, `50000000000000000n` is 0.05.
 | Sell | Crypto | `amount` | `amount-in` |
 | Sell | Fiat | `targetAmount` | `amount-out` |
 
-Responses are read as text and JSON numeric literals are preserved as strings
-before decimal arithmetic. `cryptoAmount`, `fiatAmount`, and `fee` in a quote are
+Responses preserve the exact text of JSON numbers for decimal arithmetic and
+reject numbers in response fields that require strings. Response decimals may
+contain up to 64 characters with an exponent from −40 to 40.
+`cryptoAmount`, `fiatAmount`, and `fee` in a quote are
 `bigint` in smallest units. Fractional smallest units in provider responses are
 rejected, never rounded. Requests use exact decimal literals; an amount whose
 normalized decimal representation changes through `Number` is rejected.
@@ -216,10 +218,10 @@ selection argument; provider geography restrictions can still reject a request.
 The optional second argument has an `idType` of `'uid'` or
 `'externalTransactionId'`, defaulting to `'uid'`. Other values throw `ValueError`. Empty or whitespace-only UIDs
 and external IDs outside the documented character and length limits throw `ValueError`.
-Asset and fiat IDs
-resolve against their respective unfiltered catalogs, including inactive entries;
-only matched rows are strictly validated. Unambiguous catalog names are a
-fallback; contradictory or unresolved metadata fails explicitly. Swap and Referral
+Asset and fiat IDs resolve against their respective unfiltered catalogs, including
+inactive entries. Numeric and string forms of the same ID resolve identically.
+Duplicate canonical IDs, contradictory metadata and unresolved metadata fail
+explicitly. An unambiguous catalog name is the fallback. Swap and Referral
 transactions are outside this fiat interface.
 
 | DFX state | WDK status |
@@ -328,15 +330,14 @@ Other failures thrown by `getAddress()`, `sign()` or `signTypedData()` become
 | 408 or abort deadline | `ProviderError(REQUEST_TIMEOUT)` |
 | 429 | `ProviderError(INTERNAL_SERVER_ERROR)` — provisional rate-limit mapping |
 | 5xx, other 404, all other unsuccessful statuses | `ProviderError(INTERNAL_SERVER_ERROR)` |
-| Connection or body transport failure | `ProviderError(NETWORK_ERROR)` |
+| Connection or body transport failure, or redirect detected | `ProviderError(NETWORK_ERROR)` |
 | Invalid JSON or unexpected response structure | `ProviderError(INTERNAL_SERVER_ERROR)` |
 
 HTTP 400/422 is attributed to input only for recognized input codes or explicit
 validation messages naming the quote fields or transaction UID. Unknown HTTP
 validation failures remain provider errors.
 For all endpoints, non-empty error-response `message` arrays are joined with
-`'; '` only when every element is a non-empty string after parsing. JSON numbers
-are parsed as strings and included. An empty string or any other element type
+`'; '` only when every element is a non-empty JSON string. An empty string or any other element type
 causes the entire array to fall back to `DFX HTTP <status>`.
 
 For `isValid: false`, the first structured error takes precedence over deprecated

@@ -13,7 +13,12 @@ import {
 } from '@tetherto/wdk-wallet/protocols'
 import DfxProtocol, { DfxProtocol as NamedDfxProtocol, IFiatProtocol } from '../index.js'
 import * as publicApi from '../index.js'
-import { challengeMessage, expectRequests, failure, failureSync, httpRequest, response } from './helpers.js'
+import { challengeMessage, expectRequests, failure, failureSync, httpRequest as requestFixture, response } from './helpers.js'
+
+function httpRequest (...args) {
+  const [url, init] = requestFixture(...args)
+  return [url, { ...init, redirect: 'error' }]
+}
 
 const fetchMock = jest.fn()
 const getAddressMock = jest.fn()
@@ -1198,9 +1203,25 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
     })
 
-    test('preserves a parsed numeric HTTP 422 message as a provider failure', async () => {
+    test('accepts a 64-character quote decimal', async () => {
+      const amount = '1.' + '0'.repeat(62)
+      const { protocol } = setup({}, { 'PUT /v1/buy/quote': response({ isValid: true, amount, estimatedAmount: 1, fees: { total: 0 } }) })
+      expect(await protocol.quoteBuy(OPTIONS)).toMatchObject({ fiatAmount: 100n })
+    })
+
+    test.each(['1.' + '0'.repeat(63), '1e41', '1e-41'])('rejects an oversized quote decimal %s with a provider error', async amount => {
+      const { protocol } = setup({}, { 'PUT /v1/buy/quote': response({ isValid: true, amount, estimatedAmount: 1, fees: { total: 0 } }) })
+      await failure(protocol.quoteBuy(OPTIONS), ProviderError, 'Invalid decimal in DFX response', 'INTERNAL_SERVER_ERROR')
+    })
+
+    test('accepts exponent 40 and keeps a numeric quote amount exact', async () => {
+      const { protocol } = setup({}, { 'PUT /v1/buy/quote': response('{"isValid":true,"amount":1e40,"estimatedAmount":0.123456789012345678,"fees":{"total":0}}') })
+      expect(await protocol.quoteBuy(OPTIONS)).toMatchObject({ fiatAmount: 10n ** 42n, cryptoAmount: 123456789012345678n })
+    })
+
+    test('uses the HTTP fallback for a numeric 422 message', async () => {
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response({ message: 1 }, 422) })
-      await failure(protocol.quoteBuy(OPTIONS), ProviderError, '1', 'INTERNAL_SERVER_ERROR')
+      await failure(protocol.quoteBuy(OPTIONS), ProviderError, 'DFX HTTP 422', 'INTERNAL_SERVER_ERROR')
       expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
     })
 
@@ -1507,9 +1528,9 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       expectInteractions([httpRequest('/v1/country')])
     })
 
-    test('joins a string and a parsed numeric message with a semicolon', async () => {
+    test('uses the HTTP fallback for a mixed string and numeric message', async () => {
       const { protocol } = setup({}, { 'GET /v1/country': response({ message: ['Invalid input', 1] }, 400) })
-      await failure(protocol.getSupportedCountries(), ProviderError, 'Invalid input; 1', 'INTERNAL_SERVER_ERROR')
+      await failure(protocol.getSupportedCountries(), ProviderError, 'DFX HTTP 400', 'INTERNAL_SERVER_ERROR')
       expectInteractions([httpRequest('/v1/country')])
     })
 
@@ -1526,6 +1547,23 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       const error = await failure(protocol.getSupportedCountries(), ProviderError, 'DFX network request failed', 'NETWORK_ERROR')
       expect(error.cause).toBe(DUMMY_CAUSE)
       expectRequests(fetch.mock.calls, [httpRequest('/v1/country')])
+    })
+
+    test.each([{ redirected: true }, { url: 'https://other.invalid/v1/auth' }])('rejects an unexpected auth response origin %# without reading the body', async flags => {
+      const { protocol } = setup({ network: 'ethereum' }, { 'POST /v1/auth': { ...flags, text: bodyTextMock } })
+      await failure(protocol.buy(OPTIONS), ProviderError, 'DFX network request failed', 'NETWORK_ERROR')
+      expect(bodyTextMock).not.toHaveBeenCalled()
+      expectInteractions(ETH_WIDGET_REQUESTS, [[challengeMessage(DUMMY_ADDRESS)]], [[]])
+    })
+
+    test.each(['', 'https://api.dfx.swiss/v1/country'])('accepts a response with URL %p', async url => {
+      const { protocol } = setup({}, { 'GET /v1/country': { ...response([]), url } })
+      expect(await protocol.getSupportedCountries()).toEqual([])
+    })
+
+    test('rejects a numeric country name', async () => {
+      const { protocol } = setup({}, { 'GET /v1/country': response([{ ...DUMMY_COUNTRIES[0], name: 123 }]) })
+      await failure(protocol.getSupportedCountries(), ProviderError, 'Unexpected DFX response', 'INTERNAL_SERVER_ERROR')
     })
 
     test('maps response body transport failures to NETWORK_ERROR', async () => {
@@ -1796,6 +1834,21 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       expectInteractions(DETAIL_REQUESTS, [[challengeMessage(DUMMY_ADDRESS)]], [[]])
     })
 
+    test.each(['5', 5])('resolves canonical transaction asset ID %p', async id => {
+      const { protocol } = setup({}, {
+        'GET /v1/asset': response([{ id: 'invalid' }, { ...DUMMY_ASSETS[4], id: '5e0' }]),
+        'GET /v1/transaction/detail/single?uid=123': response({ ...DUMMY_DETAIL, outputAssetId: id, outputAsset: undefined })
+      })
+      expect(await protocol.getTransactionDetail('123')).toMatchObject({ cryptoAsset: 'BUY' })
+    })
+
+    test('rejects duplicate canonical transaction asset IDs', async () => {
+      const { protocol } = setup({}, {
+        'GET /v1/asset': response([DUMMY_ASSETS[0], { ...DUMMY_ASSETS[0], id: '1' }])
+      })
+      await failure(protocol.getTransactionDetail('123'), ProviderError, 'Ambiguous transaction asset metadata', 'INTERNAL_SERVER_ERROR')
+    })
+
     test('maps a rejected transaction UID to ValueError', async () => {
       const { protocol } = setup({}, { 'GET /v1/transaction/detail/single?uid=123': response({ message: 'Invalid UID' }, 422) })
       await failure(protocol.getTransactionDetail('123'), ValueError, 'Invalid UID')
@@ -1987,7 +2040,7 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     })
 
     test.each([
-      ['POST /v1/auth', {}], ['POST /v1/auth', { accessToken: '' }],
+      ['POST /v1/auth', {}], ['POST /v1/auth', { accessToken: '' }], ['POST /v1/auth', { accessToken: 123 }],
       [`GET /v1/auth/signMessage?address=${DUMMY_ADDRESS}`, { message: '' }],
       ['GET /v1/transaction/detail/single?uid=123', null]
     ])('rejects malformed authenticated responses', async (ROUTE, DUMMY_BODY) => {

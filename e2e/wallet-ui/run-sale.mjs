@@ -20,9 +20,10 @@ import { stripVTControlCharacters } from 'node:util'
 import DfxProtocol from '@dfx.swiss/wdk-protocol-fiat-dfx'
 import WDK from '@tetherto/wdk'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
-import { Contract, Interface, JsonRpcProvider, getAddress, parseUnits } from 'ethers'
+import { Contract, Interface, JsonRpcProvider, formatUnits, getAddress, parseUnits } from 'ethers'
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../../src/constants.js'
+import { acquireAccountLock, AccountLockError } from '../account-lock.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const flowDir = fileURLToPath(new URL('./flow', import.meta.url))
@@ -88,14 +89,14 @@ const HASH_SHORT = 10
 const SALE_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
-  'account', 'depositAddress', 'ibanCountryAndClearing', 'asset', 'mode', 'hash', 'block', 'gasUsed', 'fee',
+  'account', 'depositAddress', 'apiDepositAddress', 'ibanCountryAndClearing', 'asset', 'mode', 'hash', 'block', 'gasUsed', 'fee',
   'balances', 'walletConfirmations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
 const PRODUCTION_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
-  'account', 'depositAddress', 'ibanCountryAndClearing', 'asset', 'mode',
+  'account', 'depositAddress', 'apiDepositAddress', 'ibanCountryAndClearing', 'asset', 'mode',
   'userOperationHash', 'hash', 'block', 'paymaster', 'actualGasCost', 'actualGasUsed', 'feePaidBy', 'bundlerHost', 'polBalance',
   'balances', 'walletConfirmations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
@@ -132,12 +133,12 @@ const SALE_NOT_REHEARSED = [
   'build-record',
   'maestro',
   'simulator',
-  'tesseract',
   'preflight-balance',
   'sell-quote',
   'bundler-entry-points',
   'wallet-lock',
   'clipboard',
+  'deposit-binding',
   'wallet-ui-flow',
   'send-review-screenshot',
   'send-success-screenshot',
@@ -149,7 +150,7 @@ const SALE_NOT_REHEARSED = [
 const REJECT_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
-  'account', 'depositAddress', 'ibanCountryAndClearing', 'asset', 'mode', 'observation', 'nonce',
+  'account', 'depositAddress', 'apiDepositAddress', 'ibanCountryAndClearing', 'asset', 'mode', 'observation', 'nonce',
   'balances', 'walletConfirmations', 'backend', 'backendReads', 'rpcReadRetries', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
@@ -216,6 +217,8 @@ const state = {
   clipboardPromise: null,
   lockHeld: false,
   lockDir: '',
+  accountLock: null,
+  seedBytes: null,
   udid: '',
   provider: null,
   wdk: null,
@@ -239,6 +242,10 @@ const state = {
   recordPromise: null,
   failedStep: undefined,
   screenshots: [],
+  shotDir: '',
+  shotSources: new Map(),
+  flowOutputs: [],
+  copiedShots: [],
   evidence: {},
   secrets: [],
   ibanPatterns: []
@@ -292,8 +299,34 @@ function git (args) {
   }).trim()
 }
 
+function assertTrackedInputs (head) {
+  const entries = git(['ls-files', '-v', '-z']).split('\0')
+  const hidden = entries.find(entry => /^[Sa-z] /.test(entry))
+  if (hidden) throw new NotRunError(`not run: Git index hides ${hidden.slice(2)}`)
+  let flowEntries
+  try {
+    flowEntries = readdirSync(flowDir, { recursive: true, withFileTypes: true })
+  } catch {
+    throw new NotRunError('not run: e2e/wallet-ui/flow differs from HEAD')
+  }
+  const inputs = new Set([
+    'e2e/wallet-ui/run-sale.mjs', 'e2e/wallet-ui/write-protocol.mjs', 'e2e/wallet-ui/build.sh',
+    'e2e/wallet-ui/starter.patch', 'e2e/account-lock.mjs', 'e2e/package.json', 'e2e/package-lock.json',
+    ...git(['ls-tree', '-r', '--name-only', '-z', head, '--', 'e2e/wallet-ui/flow']).split('\0').filter(Boolean),
+    ...flowEntries
+      .filter(entry => !entry.isDirectory()).map(entry => relative(repoRoot, join(entry.parentPath, entry.name)))
+  ])
+  for (const file of inputs) {
+    try {
+      if (lstatSync(join(repoRoot, file)).isFile() &&
+        git(['hash-object', '--no-filters', '--', file]) === git(['rev-parse', `${head}:${file}`])) continue
+    } catch {}
+    throw new NotRunError(`not run: ${file} differs from HEAD`)
+  }
+}
+
 function runCapture (command, args, stdinMode, env) {
-  const stdin = stdinMode === 'empty' ? 'pipe' : stdinMode === 'ignore' || stdinMode == null ? 'ignore' : stdinMode
+  const stdin = stdinMode === 'empty' || Buffer.isBuffer(stdinMode) ? 'pipe' : 'ignore'
   return new Promise((resolve, reject) => {
     let child
     let settled = false
@@ -312,6 +345,10 @@ function runCapture (command, args, stdinMode, env) {
       return
     }
     if (stdinMode === 'empty') child.stdin.end()
+    if (Buffer.isBuffer(stdinMode)) {
+      child.stdin.on('error', error => finish(reject, error))
+      child.stdin.end(stdinMode)
+    }
     const out = []
     child.stdout.on('data', chunk => out.push(chunk))
     child.stderr.on('data', () => {})
@@ -322,7 +359,7 @@ function runCapture (command, args, stdinMode, env) {
     child.on('close', code => {
       if (state.child === child) state.child = null
       finish(resolve, {
-        code: code == null ? 1 : code,
+        code,
         stdout: Buffer.concat(out).toString('utf8')
       })
     })
@@ -650,7 +687,8 @@ async function readPrivateFile (path) {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
     const stat = await file.stat()
     if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) throw new Error()
-    const text = (await file.readFile('utf8')).trim()
+    state.seedBytes = await file.readFile()
+    const text = state.seedBytes.toString('utf8').trim()
     if (!text) throw new Error()
     return text
   } catch {
@@ -952,6 +990,7 @@ function productionWdk (seed, rpc) {
 
 async function productionQuoteAndIban (seed, rpc, amountBase) {
   const wdk = productionWdk(seed, rpc)
+  state.wdk = wdk
   try {
     const account = await wdk.getAccount('polygon', 0)
     const fiat = account.getFiatProtocol('dfx')
@@ -976,9 +1015,12 @@ async function productionQuoteAndIban (seed, rpc, amountBase) {
     }
     if (!session) throw new NotRunError('not run: production sign-in returned no session')
     rememberSecret(session)
+    state.session = session
+    state.fiat = fiat
     return await readActiveIban(session)
-  } finally {
-    await wdk.dispose?.()
+  } catch (error) {
+    if (error instanceof NotRunError) throw error
+    throw new NotRunError('not run: production sale preflight failed')
   }
 }
 
@@ -1068,6 +1110,7 @@ async function rehearsePreflight (options) {
   } catch {
     throw new NotRunError('not run: git failed')
   }
+  assertTrackedInputs(moduleHead)
   if (porcelain !== '') throw new NotRunError('not run: the module working tree is not clean')
   const backendCommitStart = await readVersion(true)
   const provider = new JsonRpcProvider(options.rpc)
@@ -1126,6 +1169,12 @@ async function rehearsePreflight (options) {
 }
 
 async function preflight (options) {
+  try {
+    const browser = await chromium.launch({ headless: true })
+    await browser.close()
+  } catch {
+    throw new NotRunError('not run: headless Chromium is unavailable')
+  }
   if (options.rehearse) return rehearsePreflight(options)
   let porcelain
   let moduleHead
@@ -1135,6 +1184,7 @@ async function preflight (options) {
   } catch {
     throw new NotRunError('not run: git failed')
   }
+  assertTrackedInputs(moduleHead)
   if (porcelain !== '') throw new NotRunError('not run: the module working tree is not clean')
   assertModuleCopy()
   const build = readBuild()
@@ -1166,14 +1216,6 @@ async function preflight (options) {
   } catch {
     throw new NotRunError('not run: xcrun is not callable')
   }
-  if (productionTarget(options)) {
-    try {
-      const tesseract = captureSync('tesseract', ['--version'])
-      if (tesseract.code !== 0) throw new Error()
-    } catch {
-      throw new NotRunError('not run: tesseract is required for the production target')
-    }
-  }
   const simulatorRuntime = bootedRuntime(options.udid)
   assertNoForeignMaestro(false)
   const backendCommitStart = await readVersion(true)
@@ -1195,6 +1237,7 @@ async function preflight (options) {
   } catch {
     throw new NotRunError('not run: account could not be derived')
   }
+  state.accountLock = await acquireAccountLock({ chainId: network.chainId, account, script: 'run-sale.mjs' })
   const usdt = new Contract(productionTarget(options) ? PRODUCTION_USDT : USDT, ERC20_ABI, provider)
   let usdtBalance
   let ethBalance
@@ -1272,79 +1315,60 @@ function saleFlowShots () {
   return FLOW_SHOTS
 }
 
-function normalizeOcr (value) {
-  return String(value)
-    .toUpperCase()
-    .replace(/O/g, '0')
-    .replace(/[IL]/g, '1')
-    .replace(/S/g, '5')
-    .replace(/B/g, '8')
-    .replace(/[^0-9A-Z]/g, '')
-}
-
-function payoutOcrTail (iban) {
-  const normalized = normalizeOcr(iban)
-  if (normalized.length < 10) return ''
-  return normalized.slice(-10)
-}
-
-// The OCR text and the payout account are not logged, recorded, or put on an error.
-// On a production sale this runs on the Maestro source, before that file is copied.
-async function assertFlowShotHidesIban (source) {
-  if (!productionTarget() || !state.saleIban) return
-  const tail = payoutOcrTail(state.saleIban)
-  if (tail.length !== 10) throw new CheckError('screenshots', 'flow screenshot could not be checked')
-  let matched = false
+async function assertShotRedacted (source) {
+  let ocr, barcode
   try {
-    const result = await runCapture('tesseract', [source, '-'], 'ignore')
-    const text = result.stdout
-    result.stdout = ''
-    if (result.code !== 0) throw new Error('ocr failed')
-    matched = normalizeOcr(text).includes(tail)
-  } catch (error) {
-    if (error instanceof CheckError) throw error
-    try {
-      unlinkSync(source)
-    } catch {
-      throw new CheckError('screenshots', 'flow screenshot could not be read')
-    }
-    throw new CheckError('screenshots', 'flow screenshot could not be read')
-  }
-  if (!matched) return
-  try {
-    unlinkSync(source)
+    ocr = await runCapture('tesseract', [source, '-'], 'ignore')
+    barcode = await runCapture('zbarimg', ['--quiet', '--raw', source], 'ignore')
   } catch {
-    throw new CheckError('screenshots', 'flow screenshot shows the payout IBAN')
+    throw new CheckError('screenshots', 'screenshot scanners could not run')
   }
-  throw new CheckError('screenshots', 'flow screenshot shows the payout IBAN; deleted')
+  if (ocr.code !== 0 || (barcode.code !== 0 && barcode.code !== 4)) {
+    throw new CheckError('screenshots', 'screenshot scanners could not read an image')
+  }
+  const text = compact(ocr.stdout)
+  const iban = compact(state.saleIban).toUpperCase()
+  if ((iban && (text.toUpperCase().includes(iban) || text.toUpperCase().includes(iban.slice(-8)))) ||
+    /[A-Z]{2}\d{2}[A-Z0-9]{11,30}/.test(text) || barcode.code === 0 || barcode.stdout.length > 0) {
+    throw new CheckError('screenshots', 'screenshot contains account details or a scannable code')
+  }
 }
 
-async function copyShots (fromDir, toDir) {
-  const copied = []
-  const visit = async dir => {
-    let entries
-    try {
-      entries = readdirSync(dir, { withFileTypes: true })
-    } catch (error) {
-      if (error.code === 'ENOENT') return
-      throw error
-    }
-    for (const entry of entries) {
-      const path = join(dir, entry.name)
-      if (entry.isDirectory()) {
-        await visit(path)
-      } else if (entry.isFile() && entry.name.endsWith('.png') && path.includes('takeScreenshot')) {
-        const dest = join(toDir, entry.name)
-        if (productionTarget() && state.saleIban) {
-          await assertFlowShotHidesIban(path)
-        }
-        copyFileSync(path, dest, constants.COPYFILE_EXCL)
-        copied.push({ file: entry.name, sha256: sha256File(dest) })
-      }
-    }
+function registerShot (file, path) {
+  if (state.shotSources.has(file)) throw new CheckError('screenshots', 'duplicate screenshot')
+  state.shotSources.set(file, path)
+  state.screenshots.push({ file, sha256: sha256File(path) })
+}
+
+function assertShotUnchanged (item) {
+  if (sha256File(state.shotSources.get(item.file)) !== item.sha256) {
+    throw new CheckError('screenshots', 'screenshot changed after capture')
   }
-  await visit(fromDir)
-  return copied
+}
+
+function discardCopiedShots () {
+  for (const dest of state.copiedShots.splice(0)) {
+    try { unlinkSync(dest) } catch (error) { cleanupWarning(error) }
+  }
+}
+
+async function copyShots () {
+  for (const item of state.screenshots) {
+    await assertShotRedacted(state.shotSources.get(item.file))
+    assertShotUnchanged(item)
+  }
+  if (state.interrupted) throw new CheckError('interrupted', 'run interrupted before screenshots were kept')
+  try {
+    for (const item of state.screenshots) {
+      assertShotUnchanged(item)
+      const dest = join(state.options.screenshots, item.file)
+      copyFileSync(state.shotSources.get(item.file), dest, constants.COPYFILE_EXCL)
+      state.copiedShots.push(dest)
+    }
+  } catch {
+    discardCopiedShots()
+    throw new CheckError('screenshots', 'screenshot copy failed')
+  }
 }
 
 function maestroSecretEnv (secrets) {
@@ -1357,6 +1381,7 @@ function maestroSecretEnv (secrets) {
 async function runFlow (file, env, secrets) {
   const debugDir = mkdtempSync(join(tmpdir(), 'wallet-ui-debug-'))
   const outDir = mkdtempSync(join(tmpdir(), 'wallet-ui-out-'))
+  state.flowOutputs.push(outDir)
   const childEnv = maestroSecretEnv(secrets)
   const args = ['--udid', state.udid, 'test']
   for (const [key, value] of Object.entries(env)) args.push('-e', `${key}=${value}`)
@@ -1364,20 +1389,20 @@ async function runFlow (file, env, secrets) {
   try {
     const result = await runCapture('maestro', args, 'ignore', childEnv)
     if (result.code !== 0) state.failedStep = failedStep(result.stdout)
-    let copied = []
     try {
-      copied = await copyShots(outDir, state.options.screenshots)
+      for (const entry of readdirSync(outDir, { recursive: true, withFileTypes: true })) {
+        const path = join(entry.parentPath, entry.name)
+        if (entry.isFile() && entry.name.endsWith('.png') && path.includes('takeScreenshot')) registerShot(entry.name, path)
+      }
     } catch (error) {
       if (error instanceof CheckError) throw error
       const unpaid = purchaseMode() ? 'nothing paid' : 'nothing sent'
       const step = state.evidence.depositAddress && confirmationCount(result.stdout) === 1 ? undefined : state.failedStep
-      throw new CheckError('screenshots', `screenshot copy failed${state.evidence.depositAddress ? '' : `; ${unpaid}`}`, step)
+      throw new CheckError('screenshots', `screenshot could not be staged${state.evidence.depositAddress ? '' : `; ${unpaid}`}`, step)
     }
-    state.screenshots.push(...copied)
     return { code: result.code, stdout: result.stdout }
   } finally {
     rmSync(debugDir, { recursive: true, force: true })
-    rmSync(outDir, { recursive: true, force: true })
   }
 }
 
@@ -1421,19 +1446,16 @@ function clearClipboard () {
   return state.clipboardPromise
 }
 
-async function copySeed (seedFile) {
+async function copySeed () {
   state.clipboard = true
-  let fd
   try {
-    fd = openSync(seedFile, constants.O_RDONLY | constants.O_NOFOLLOW)
+    const result = await runCapture('xcrun', ['simctl', 'pbcopy', state.udid], state.seedBytes)
+    if (result.code !== 0) throw new Error()
   } catch {
     throw new CheckError('clipboard', 'nothing sent')
-  }
-  try {
-    const result = await runCapture('xcrun', ['simctl', 'pbcopy', state.udid], fd)
-    if (result.code !== 0) throw new CheckError('clipboard', 'nothing sent')
   } finally {
-    closeSync(fd)
+    state.seedBytes.fill(0)
+    state.seedBytes = null
   }
 }
 
@@ -1651,6 +1673,30 @@ async function checkChain (prelude, hash, depositAddress) {
   ]
 }
 
+function userOperationLogs (raw, userOpHash, eventTopic) {
+  const logs = Array.isArray(raw.logs) ? raw.logs : []
+  const events = logs.filter(log => {
+    try {
+      return getAddress(log.address) === ENTRY_POINT && String(log.topics?.[0] ?? '').toLowerCase() === eventTopic
+    } catch {
+      return false
+    }
+  })
+  const matches = events.filter(log => String(log.topics?.[1] ?? '').toLowerCase() === userOpHash.toLowerCase())
+  if (matches.length !== 1) throw new CheckError('userop-event', `found ${matches.length} UserOperationEvent logs`)
+  const eventLog = matches[0]
+  const end = quantity(eventLog.logIndex, 'userop-event')
+  let start = -1n
+  for (const log of events) {
+    const index = quantity(log.logIndex, 'userop-event')
+    if (index < end && index > start) start = index
+  }
+  return { eventLog, logs: logs.filter(log => {
+    const index = quantity(log?.logIndex, 'transfer')
+    return index > start && index < end
+  }) }
+}
+
 async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   const amount = state.options.amountBase
   const userOp = await readUserOperationReceipt(userOpHash)
@@ -1674,20 +1720,10 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   const iface = new Interface([USER_OP_EVENT_ABI])
   const event = iface.getEvent('UserOperationEvent')
   if (!event) throw new CheckError('userop-event', 'UserOperationEvent is not in the interface')
-  const topic0 = event.topicHash.toLowerCase()
-  const opLogs = Array.isArray(raw.logs) ? raw.logs.filter(log => {
-    try {
-      return getAddress(log.address) === ENTRY_POINT &&
-        String(log.topics?.[0] ?? '').toLowerCase() === topic0 &&
-        String(log.topics?.[1] ?? '').toLowerCase() === userOpHash.toLowerCase()
-    } catch {
-      return false
-    }
-  }) : []
-  if (opLogs.length !== 1) throw new CheckError('userop-event', `found ${opLogs.length} UserOperationEvent logs`)
+  const { eventLog, logs } = userOperationLogs(raw, userOpHash, event.topicHash.toLowerCase())
   let decoded
   try {
-    decoded = iface.parseLog({ topics: opLogs[0].topics, data: opLogs[0].data })
+    decoded = iface.parseLog({ topics: eventLog.topics, data: eventLog.data })
   } catch {
     throw new CheckError('userop-event', 'UserOperationEvent did not decode')
   }
@@ -1708,7 +1744,8 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   } catch {
     throw new CheckError('userop-event', 'sender is not an address')
   }
-  if (paymaster === eventSender || paymaster.toLowerCase() === String(prelude.account).toLowerCase()) {
+  if (eventSender !== prelude.account) throw new CheckError('userop-event', 'event sender is not the account')
+  if (paymaster === eventSender) {
     throw new CheckError('userop-event', 'paymaster is the sender or the account')
   }
   const actualGasCost = decoded.args.actualGasCost
@@ -1716,7 +1753,7 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   if (typeof actualGasCost !== 'bigint' || typeof actualGasUsed !== 'bigint') {
     throw new CheckError('userop-event', 'gas figures are not quantities')
   }
-  const transfers = Array.isArray(raw.logs) ? raw.logs.filter(log => {
+  const transfers = logs.filter(log => {
     try {
       if (getAddress(log.address) !== PRODUCTION_USDT || String(log.topics?.[0] ?? '').toLowerCase() !== TRANSFER_TOPIC) return false
       const from = addressFromTopic(log.topics?.[1], 'transfer')
@@ -1725,7 +1762,7 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
     } catch {
       return false
     }
-  }) : []
+  })
   if (transfers.length !== 1) throw new CheckError('transfer', `found ${transfers.length} USDT Transfer logs from the account to the deposit address`)
   const block = Number(quantity(raw.blockNumber, 'receipt'))
   if (!Number.isSafeInteger(block) || block < 1) throw new CheckError('receipt', 'block number is not usable')
@@ -1947,6 +1984,7 @@ function backendView (row) {
   return {
     id: plain(row.id, 'backend-shape'),
     uid: plain(row.uid, 'backend-shape'),
+    inputTxId: row.inputTxId,
     state: plain(row.state, 'backend-shape'),
     reason: row.reason == null ? null : plain(row.reason, 'backend-shape'),
     outputAmount: row.outputAmount == null ? null : plain(row.outputAmount, 'backend-shape'),
@@ -1970,9 +2008,9 @@ async function sessionFor (seed, rpc) {
     const account = await wdk.getAccount(key, 0)
     const fiat = account.getFiatProtocol('dfx')
     state.fiat = fiat
-    // sell() is the public call that returns a session. It opens a second sandbox sale.
-    const cryptoAmount = production ? state.options.amountBase : USDT_AMOUNT
-    ;({ sellUrl } = await fiat.sell({ cryptoAsset: 'USDT', fiatCurrency: 'EUR', cryptoAmount }))
+    const asset = selectedAsset()
+    const cryptoAmount = production ? state.options.amountBase : asset.baseUnits
+    ;({ sellUrl } = await fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount }))
   } catch {
     throw new CheckError('backend-auth', production ? 'production sign-in failed' : 'sandbox sign-in failed')
   }
@@ -1987,6 +2025,45 @@ async function sessionFor (seed, rpc) {
   rememberSecret(session)
   state.session = session
   return session
+}
+
+async function bindDepositAddress (session, iban, clipboardAddress) {
+  const asset = selectedAsset()
+  const blockchain = productionTarget() ? 'Polygon' : 'Sepolia'
+  const amount = productionTarget() ? state.options.amountBase : asset.baseUnits
+  const headers = { authorization: `Bearer ${session}`, accept: 'application/json' }
+  try {
+    const [assetCatalog, fiatCatalog] = await Promise.all([`/v1/asset?blockchains=${blockchain}`, '/v1/fiat'].map(path =>
+      fetch(`${apiOrigin()}${path}`, { headers, redirect: 'error', signal: AbortSignal.timeout(30_000) })
+    ))
+    if (!assetCatalog.ok || !fiatCatalog.ok) throw new Error()
+    const assets = (await assetCatalog.json()).filter(row => row?.name === asset.symbol && row.blockchain === blockchain && row.sellable === true)
+    const currencies = (await fiatCatalog.json()).filter(row => row?.name === 'EUR')
+    if (assets.length !== 1 || currencies.length !== 1) throw new Error()
+    const assetId = assets[0].id
+    const currencyId = currencies[0].id
+    if ([assetId, currencyId].some(id => !Number.isSafeInteger(id) || id <= 0)) throw new Error()
+    const request = JSON.stringify({ asset: { id: assetId }, currency: { id: currencyId }, iban })
+    const response = await fetch(`${apiOrigin()}/v1/sell/paymentInfos`, {
+      method: 'PUT',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: `${request.slice(0, -1)},"amount":${formatUnits(amount, asset.decimals)}}`,
+      redirect: 'error',
+      signal: AbortSignal.timeout(30_000)
+    })
+    if (!response.ok) throw new Error()
+    const info = await response.json()
+    if (info?.isValid !== true || info.currency?.id !== currencyId || info.currency?.name !== 'EUR' ||
+      info.asset?.id !== assetId || info.asset?.blockchain !== blockchain ||
+      typeof info.beneficiary?.iban !== 'string' || compact(info.beneficiary.iban).toUpperCase() !== iban ||
+      (typeof info.amount !== 'string' && typeof info.amount !== 'number') ||
+      parseUnits(String(info.amount), asset.decimals) !== amount) throw new Error()
+    const address = getAddress(info.depositAddress)
+    if (address !== clipboardAddress) throw new Error()
+    state.evidence.apiDepositAddress = address
+  } catch {
+    throw new CheckError('deposit-binding', 'nothing sent')
+  }
 }
 
 async function readTransactions (session, preflight = false) {
@@ -2071,7 +2148,7 @@ function bookingShotName (uid, session) {
 }
 
 function absentShot (name, failedCheck) {
-  const filePath = resolve(state.options.screenshots, name)
+  const filePath = resolve(state.shotDir, name)
   try {
     lstatSync(filePath)
   } catch (error) {
@@ -2193,7 +2270,7 @@ async function captureExplorer (browser, hash) {
         continue
       }
       await maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], false, 'explorer', [hash], 'explorer-capture')
-      state.screenshots.push({ file: name, sha256: sha256File(filePath) })
+      registerShot(name, filePath)
       return
     }
     throw new CheckError('explorer-capture', 'explorer did not show the hash and Success within 5 minutes')
@@ -2209,7 +2286,7 @@ function shortenedTx (hash) {
   return (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
 }
 
-async function captureBookingPage (browser, session, uid, expected, keep) {
+async function captureBookingPage (browser, session, uid, expected, keep, onCompleted) {
   const name = bookingShotName(uid, session)
   const filePath = absentShot(name, 'booking-capture')
   let context
@@ -2217,23 +2294,41 @@ async function captureBookingPage (browser, session, uid, expected, keep) {
     context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } })
     const page = await context.newPage()
     await page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?session=${encodeURIComponent(session)}&lang=en`)
-    try {
-      await page.waitForFunction(checks => {
-        const lines = (globalThis.document.body?.innerText || '').split('\n').map(line => line.trim()).filter(Boolean)
-        const matches = (label, value, lowercase = false) => {
-          const indexes = lines.flatMap((line, index) => line === label ? [index] : [])
-          if (indexes.length !== 1) return false
-          const next = lines[indexes[0] + 1]
-          return lowercase ? next?.toLowerCase() === value : next === value
-        }
-        return checks.every(item => matches(item.label, item.value, item.lowercase === true))
-      }, expected, { timeout: 60_000 })
-    } catch (error) {
-      if (error.name !== 'TimeoutError') throw error
-      throw new CheckError('booking-capture', 'Booking page did not show id, hash and state within 60 seconds')
+    const stateCheck = expected.find(item => item.label === 'State')
+    const waitForState = async () => {
+      try {
+        const handle = await page.waitForFunction(({ checks, allowCompleted }) => {
+          const lines = (globalThis.document.body?.innerText || '').split('\n').map(line => line.trim()).filter(Boolean)
+          const valueFor = label => {
+            const indexes = lines.flatMap((line, index) => line === label ? [index] : [])
+            return indexes.length === 1 ? lines[indexes[0] + 1] : undefined
+          }
+          return checks.every(item => {
+            const value = valueFor(item.label)
+            return (item.lowercase ? value?.toLowerCase() : value) === item.value ||
+              (item.label === 'State' && allowCompleted && value === 'Completed')
+          }) && valueFor('State')
+        }, { checks: expected, allowCompleted: Boolean(onCompleted) }, { timeout: 60_000 })
+        return await handle.jsonValue()
+      } catch (error) {
+        if (error.name !== 'TimeoutError') throw error
+        throw new CheckError('booking-capture', 'Booking page did not show id, hash and state within 60 seconds')
+      }
     }
-    await maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], true, 'booking', keep, 'booking-capture')
-    state.screenshots.push({ file: name, sha256: sha256File(filePath) })
+    let shown = await waitForState()
+    while (true) {
+      if (shown !== stateCheck.value) {
+        await onCompleted()
+        keep = keep.map(value => value === stateCheck.value ? shown : value)
+        stateCheck.value = shown
+      }
+      await maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], true, 'booking', keep, 'booking-capture')
+      const after = await waitForState()
+      if (after === shown) break
+      await assertShotRedacted(filePath)
+      shown = after
+    }
+    registerShot(name, filePath)
   } catch (error) {
     if (error instanceof CheckError) throw error
     throw new CheckError('booking-capture', 'booking capture failed')
@@ -2250,7 +2345,9 @@ async function captureBooking (browser, session, hash, sale) {
     { label: 'Type', value: 'Sell' },
     { label: 'State', value: stateText },
     { label: 'Input TX', value: inputTx, lowercase: true }
-  ], [String(sale.id), 'Sell', stateText, inputTx])
+  ], [String(sale.id), 'Sell', stateText, inputTx], sale.state === 'PayoutInProgress'
+    ? async () => { await assertModuleStatus(await refreshCompletedSale(session, hash, sale), session, hash) }
+    : undefined)
 }
 
 async function capturePurchaseBooking (browser, session, hash, row) {
@@ -2280,17 +2377,29 @@ async function captureEvidence (session, hash, sale) {
   }
 }
 
-async function assertModuleStatus (sale) {
+async function refreshCompletedSale (session, hash, sale) {
+  const found = inspectSaleRows(await readTransactions(session), hash)
+  if (sale.state !== 'PayoutInProgress' || found.row?.state !== 'Completed' ||
+    found.row.id !== sale.id || found.row.uid !== sale.uid) {
+    throw new CheckError('backend-state', 'backend did not confirm the same sale advancing to Completed')
+  }
+  return found.row
+}
+
+async function assertModuleStatus (sale, session, hash) {
   if (sale.state !== 'PayoutInProgress' && sale.state !== 'Completed') {
     throw new CheckError('module-status', 'module status does not match the sale')
   }
-  const expected = sale.state === 'Completed' ? 'completed' : 'in_progress'
   let detail
   try {
     detail = await state.fiat.getTransactionDetail(String(sale.uid))
   } catch {
     throw new CheckError('module-status', 'module detail failed')
   }
+  if (sale.state === 'PayoutInProgress' && detail?.status === 'completed') {
+    sale = await refreshCompletedSale(session, hash, sale)
+  }
+  const expected = sale.state === 'Completed' ? 'completed' : 'in_progress'
   if (detail?.cryptoAsset !== selectedAsset().symbol || detail?.fiatCurrency !== 'EUR' || detail?.status !== expected) {
     throw new CheckError('module-status', 'module status does not match the sale')
   }
@@ -2299,11 +2408,13 @@ async function assertModuleStatus (sale) {
     fiatCurrency: detail.fiatCurrency,
     status: detail.status
   }
+  return sale
 }
 
 function sendFlowEnv (depositRaw) {
   const asset = selectedAsset()
   return {
+    DEP_ADDRESS: depositRaw,
     DEP_HEAD: depositRaw.slice(0, 6),
     DEP_TAIL: depositRaw.slice(-4),
     ASSET_TESTID: asset.assetTestId,
@@ -2332,6 +2443,12 @@ async function assertClosedBackendAndTree (prelude) {
   state.evidence.moduleHead = head
   if (porcelain !== '' || head !== prelude.moduleHead) {
     throw new CheckError('dirty-tree', 'the module tree changed during the run')
+  }
+  try {
+    assertTrackedInputs(head)
+  } catch (error) {
+    state.evidence.dirty = true
+    throw new CheckError('dirty-tree', error.message)
   }
 }
 
@@ -2444,9 +2561,8 @@ function transactionIds (rows) {
 }
 
 async function rejectShotSet (expectedShots) {
-  const options = state.options
   const shots = state.screenshots.map(item => {
-    if (sha256File(join(options.screenshots, item.file)) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed after capture')
+    assertShotUnchanged(item)
     return item
   })
   const byName = new Map(shots.map(item => [item.file, item]))
@@ -2459,7 +2575,6 @@ async function rejectShotSet (expectedShots) {
 async function rejectTransfer (prelude, depositAddress, depositRaw) {
   const options = state.options
   const asset = selectedAsset()
-  await sessionFor(prelude.seed, options.rpc)
   const baseline = await readTransactions(state.session)
   const baselineIds = transactionIds(baseline)
   const fromBlock = await headBlock(prelude.provider)
@@ -2518,7 +2633,7 @@ function purchaseExternalId (moduleHead) {
 
 function assertBuyFlowShots () {
   const shots = state.screenshots.map(item => {
-    if (sha256File(join(state.options.screenshots, item.file)) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed after capture')
+    assertShotUnchanged(item)
     return item
   })
   const byName = new Map(shots.map(item => [item.file, item]))
@@ -2634,6 +2749,7 @@ function purchaseBackendFields (row, externalTransactionId) {
   return {
     id: plain(row.id, 'backend-shape'),
     uid: plain(row.uid, 'backend-shape'),
+    outputTxId: row.outputTxId,
     state: plain(row.state, 'backend-shape'),
     inputAmount: plain(row.inputAmount, 'backend-shape'),
     outputAmount: plain(row.outputAmount, 'backend-shape'),
@@ -2810,7 +2926,7 @@ async function capturePurchaseEvidence (session, hash, row) {
 
 async function buyAndCheck (prelude) {
   const options = state.options
-  await copySeed(options.seedFile)
+  await copySeed()
   const iban = prelude.activeIban
   state.saleIban = iban
   rememberIban(iban)
@@ -2827,6 +2943,7 @@ async function buyAndCheck (prelude) {
   flow.stdout = ''
   if (flowCode !== 0) throw new CheckError('flow-buy', 'nothing paid', state.failedStep)
   assertBuyFlowShots()
+  await assertShotRedacted(state.shotSources.get(BUY_FLOW_SHOTS[0]))
   if (state.interrupted) throw new CheckError('interrupted', 'nothing paid')
   const session = await purchaseSession(prelude.seed, options.rpc, options.fiatCents)
   console.log(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR`)
@@ -2845,7 +2962,7 @@ async function buyAndCheck (prelude) {
 
 function assertCapturedShots (flowShots, explorerName, bookingName) {
   const shots = state.screenshots.map(item => {
-    if (sha256File(join(state.options.screenshots, item.file)) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed after capture')
+    assertShotUnchanged(item)
     return item
   })
   const byName = new Map(shots.map(item => [item.file, item]))
@@ -2899,14 +3016,17 @@ async function readSaleTransfer (prelude, userOpHash) {
     throw new CheckError('userop-receipt', 'user operation receipt has no transaction hash')
   }
   const raw = await readReceipt(prelude.provider, txHashRaw.toLowerCase())
-  const logs = Array.isArray(raw.logs) ? raw.logs.filter(log => {
+  const event = new Interface([USER_OP_EVENT_ABI]).getEvent('UserOperationEvent')
+  if (!event) throw new CheckError('userop-event', 'UserOperationEvent is not in the interface')
+  const operation = userOperationLogs(raw, userOpHash, event.topicHash.toLowerCase())
+  const logs = operation.logs.filter(log => {
     try {
       if (getAddress(log.address) !== PRODUCTION_USDT || String(log.topics?.[0] ?? '').toLowerCase() !== TRANSFER_TOPIC) return false
       return addressFromTopic(log.topics?.[1], 'transfer') === prelude.account
     } catch {
       return false
     }
-  }) : []
+  })
   if (logs.length !== 1) throw new CheckError('transfer', `found ${logs.length} USDT Transfer logs from the account`)
   return {
     depositAddress: addressFromTopic(logs[0].topics?.[2], 'transfer'),
@@ -2928,8 +3048,7 @@ async function rehearseSale (prelude) {
     if (!found.row) throw new CheckError('backend-count', 'found 0 records')
     throw new CheckError('backend-state', `state ${found.row.state}; reason ${found.row.reason ?? 'none'}`)
   }
-  const sale = found.row
-  await assertModuleStatus(sale)
+  const sale = await assertModuleStatus(found.row, session, state.evidence.hash)
   await captureEvidence(session, state.evidence.hash, sale)
   await assertClosedBackendAndTree(prelude)
   assertCapturedShots([], explorerShotName(state.evidence.hash), bookingShotName(sale.uid, session))
@@ -2947,10 +3066,7 @@ async function rehearsePurchase (prelude) {
   } else if (typeof externalId === 'string') {
     state.evidence.backend = purchaseBackend(row)
     state.evidence.externalTransactionId = state.evidence.backend.externalTransactionId
-    state.evidence.notRehearsed = []
-    if (state.evidence.externalTransactionId !== externalId) {
-      throw new CheckError('backend-match', 'externalTransactionId does not match')
-    }
+    state.evidence.notRehearsed = ['external-id-match']
   } else {
     throw new CheckError('backend-match', 'externalTransactionId is not a string or null')
   }
@@ -2972,9 +3088,11 @@ async function rehearsePurchase (prelude) {
 
 async function sendAndCheck (prelude) {
   const options = state.options
-  await copySeed(options.seedFile)
   const production = productionTarget()
   const iban = production ? prelude.activeIban : inventedIban()
+  const session = production ? state.session : await sessionFor(prelude.seed, options.rpc)
+  if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
+  await copySeed()
   state.saleIban = iban
   rememberIban(iban)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
@@ -2999,6 +3117,7 @@ async function sendAndCheck (prelude) {
     throw new CheckError('clipboard', 'nothing sent')
   }
   state.evidence.depositAddress = depositAddress
+  await bindDepositAddress(session, iban, depositAddress)
   assertNoForeignMaestro(true)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   if (options.reject) {
@@ -3021,29 +3140,13 @@ async function sendAndCheck (prelude) {
   else if (selectedAsset().symbol === 'ETH') await checkEthChain(prelude, hash, depositAddress)
   else await checkChain(prelude, hash, depositAddress)
   const chainHash = productionTarget() ? state.evidence.hash : hash
-  const session = await sessionFor(prelude.seed, options.rpc)
-  const sale = await followBackend(session, chainHash, options.follow)
-  await assertModuleStatus(sale)
+  const sale = await assertModuleStatus(await followBackend(session, chainHash, options.follow), session, chainHash)
   await captureEvidence(session, chainHash, sale)
   await assertClosed(prelude)
   const explorerName = explorerShotName(chainHash)
   const bookingName = bookingShotName(sale.uid, session)
   const flowShots = saleFlowShots()
-  const expectedShots = [...flowShots, explorerName, bookingName]
-  const shots = state.screenshots.map(item => {
-    if (sha256File(join(options.screenshots, item.file)) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed after capture')
-    return item
-  })
-  const byName = new Map(shots.map(item => [item.file, item]))
-  if (byName.size !== shots.length || flowShots.some(name => !byName.has(name))) {
-    throw new CheckError('screenshots', `found ${shots.map(item => item.file).join(', ') || 'none'}`)
-  }
-  if (!byName.has(explorerName)) throw new CheckError('explorer-capture', 'explorer screenshot missing')
-  if (!byName.has(bookingName)) throw new CheckError('booking-capture', 'booking screenshot missing')
-  if (byName.size !== expectedShots.length) {
-    throw new CheckError('screenshots', `found ${shots.map(item => item.file).join(', ') || 'none'}`)
-  }
-  state.evidence.screenshots = expectedShots.map(name => byName.get(name))
+  assertCapturedShots(flowShots, explorerName, bookingName)
 }
 
 function measuredRecord () {
@@ -3059,6 +3162,7 @@ function measuredRecord () {
       if (state.screenshots.length || evidence.screenshots) body.screenshots = evidence.screenshots || state.screenshots
     } else if (evidence[key] !== undefined) body[key] = evidence[key]
   }
+  if (state.options.send) body.command = state.command
   if (state.failedStep !== undefined) body.failedStep = state.failedStep
   return body
 }
@@ -3164,9 +3268,8 @@ function assertRehearsalPass (body) {
       throw new CheckError('module-status', 'module status by external id ran')
     }
   } else {
-    if (!Array.isArray(skipped) || skipped.length !== 0) throw new CheckError('record', 'notRehearsed is wrong')
-    if (typeof body.externalTransactionId !== 'string' || body.backend.externalTransactionId !== body.externalTransactionId) {
-      throw new CheckError('backend-match', 'externalTransactionId does not match')
+    if (!Array.isArray(skipped) || skipped.length !== 1 || skipped[0] !== 'external-id-match') {
+      throw new CheckError('record', 'notRehearsed is wrong')
     }
     if (!purchaseDetailIsCompleted(body.moduleStatus?.byExternalId)) {
       throw new CheckError('module-status', 'module status does not match the purchase')
@@ -3263,6 +3366,7 @@ async function writeFail (error) {
   if (state.recordWritten || !state.options?.record) return
   const failedCheck = error instanceof CheckError ? error.failedCheck : 'run'
   const body = measuredRecord()
+  if (body.screenshots) body.screenshots = []
   body.result = rehearsalMode() ? 'rehearsal-fail' : 'fail'
   body.failedCheck = failedCheck
   try {
@@ -3280,6 +3384,11 @@ function cleanupWarning (error) {
 function releaseResources () {
   if (state.releasePromise) return state.releasePromise
   state.releasePromise = (async () => {
+    state.seedBytes?.fill(0)
+    state.seedBytes = null
+    for (const dir of [...state.flowOutputs, state.shotDir].filter(Boolean)) {
+      try { rmSync(dir, { recursive: true, force: true }) } catch (error) { cleanupWarning(error) }
+    }
     try {
       if (state.browser) {
         const browser = state.browser
@@ -3300,6 +3409,9 @@ function releaseResources () {
         state.wdk = null
         await wdk.dispose?.()
       }
+    } catch (error) { cleanupWarning(error) }
+    try {
+      state.accountLock?.()
     } catch (error) { cleanupWarning(error) }
     try {
       if (state.lockHeld) {
@@ -3357,6 +3469,7 @@ function installSignalHandlers () {
       try { await clearWalletState() } catch (error) { cleanupWarning(error) }
       try {
         if (state.recordPromise) await state.recordPromise.catch(() => {})
+        if (!state.recordWritten) discardCopiedShots()
         if (state.options?.record && state.flow1Started && !state.recordWritten) await writeFail(new CheckError('interrupted', `received ${signal}`))
       } catch (error) { cleanupWarning(error) }
       try { await releaseResources() } catch (error) { cleanupWarning(error) }
@@ -3368,7 +3481,12 @@ function installSignalHandlers () {
 }
 
 async function main () {
-  const options = parseArgs(process.argv.slice(2))
+  const args = process.argv.slice(2)
+  const options = parseArgs(args)
+  const redactedArgs = new Map([
+    ['--seed-file', '<seed file>'], ['--record', '<file>'], ['--screenshots', '<dir>'], ['--rpc', '<url>']
+  ])
+  state.command = args.map((value, index) => redactedArgs.get(args[index - 1]) ?? value)
   state.options = options
   state.udid = options.udid
   if (options.screenshots) prepareScreenshots(options.screenshots)
@@ -3396,6 +3514,7 @@ async function main () {
     console.log('wallet-ui preflight ok')
     return
   }
+  state.shotDir = mkdtempSync(join(tmpdir(), 'wallet-ui-shots-'))
   if (options.rehearse) {
     state.evidence = {
       rehearsal: true,
@@ -3446,27 +3565,34 @@ async function main () {
       const body = measuredRecord()
       body.result = 'rehearsal-pass'
       assertRehearsalPass(body)
+      await copyShots()
       state.recordPromise = writeRecord(body)
       await state.recordPromise
       console.log('wallet-ui rehearsal: pass (read-only; not a run)')
       return
+    }
+    for (const scanner of ['tesseract', 'zbarimg']) {
+      try {
+        if (captureSync(scanner, ['--version']).code !== 0) throw new Error()
+      } catch {
+        throw new CheckError('screenshots', 'required screenshot scanners are unavailable')
+      }
     }
     if (options.buy) await buyAndCheck(prelude)
     else await sendAndCheck(prelude)
     await clearClipboard()
     await clearWalletState()
     if (installedBundleSha(options.udid) !== prelude.build.mainJsbundleSha256) throw new CheckError('bundle', 'installed main.jsbundle changed during cleanup')
-    for (const item of state.screenshots) {
-      if (sha256File(join(options.screenshots, item.file)) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed after capture')
-    }
     const body = measuredRecord()
     body.result = 'pass'
     assertPass(body)
+    await copyShots()
     if (state.interrupted) await state.signalPromise
     state.recordPromise = writeRecord(body)
     await state.recordPromise
     console.log(body.mode === 'rejected' ? 'wallet-ui pass: rejected' : `wallet-ui pass: ${body.hash}`)
   } catch (error) {
+    if (!state.recordWritten) discardCopiedShots()
     if (state.interrupted) {
       await state.signalPromise
       return
@@ -3507,13 +3633,13 @@ try {
 } catch (error) {
   const message = redact(error?.message ?? error)
   const name = error instanceof CheckError ? `${error.failedCheck}: ` : ''
-  if (error instanceof UsageError || error instanceof NotRunError) console.error(`wallet-ui: ${message}`)
+  if (error instanceof UsageError || error instanceof NotRunError || error instanceof AccountLockError) console.error(`wallet-ui: ${message}`)
   else if (error instanceof CheckError && error.failedCheck === 'clipboard' && state.evidence.clipboardCleared === false) console.error(`wallet-ui failed: ${message}`)
   else console.error(`wallet-ui failed: ${name}${message}${error?.failedStep ? `; step: ${error.failedStep}` : ''}`)
   if (error instanceof UsageError) process.exitCode = 2
-  else if (error instanceof NotRunError) process.exitCode = 3
+  else if (error instanceof NotRunError || error instanceof AccountLockError) process.exitCode = 3
   else process.exitCode = 1
-  if (rehearsalMode() && !(error instanceof UsageError) && !(error instanceof NotRunError)) {
+  if (rehearsalMode() && process.exitCode === 1) {
     console.log('wallet-ui rehearsal: fail (read-only; not a run)')
   }
 } finally {

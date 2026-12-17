@@ -1,10 +1,8 @@
 // Copyright 2026 DFX AG
 // SPDX-License-Identifier: Apache-2.0
 
-import { constants, mkdirSync, rmdirSync } from 'node:fs'
+import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import {
   AbiCoder,
   Contract,
@@ -22,6 +20,7 @@ import {
 } from 'ethers'
 import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
+import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -121,7 +120,10 @@ function parseArgs (args) {
   }
   if (!['http:', 'https:'].includes(bundlerProtocol)) throw new Error('--bundler must use HTTP or HTTPS')
   options.local = ['127.0.0.1', 'localhost'].includes(new URL(options.rpc).hostname.toLowerCase())
-  if (options.forkFund !== undefined && !options.local) throw new Error('--fork-fund is allowed only with a local RPC host')
+  if (options.forkFund !== undefined && !options.local) throw new NotRunError('not run: --fork-fund requires a local RPC host')
+  if (options.forkFund !== undefined && !['127.0.0.1', 'localhost'].includes(new URL(options.bundler).hostname)) {
+    throw new NotRunError('not run: --fork-fund requires a local bundler host')
+  }
   if (!options.native && options.forkFund !== undefined && options.token !== getAddress(DEFAULT_TOKEN)) {
     throw new Error('--fork-fund supports only Base USDC')
   }
@@ -264,12 +266,13 @@ function userOperationLog (txReceipt, userOpHash, safe) {
 async function main () {
   let seed
   let provider
-  let lockDir = ''
+  const locks = []
   const releaseLock = () => {
-    if (lockDir) {
-      rmdirSync(lockDir)
-      lockDir = ''
+    let failure
+    while (locks.length) {
+      try { locks.pop()() } catch (error) { failure ??= error }
     }
+    if (failure) throw failure
   }
   const onSignal = signal => {
     try { releaseLock() } catch { console.error('bundler-send failed: lock cleanup failed') }
@@ -308,13 +311,14 @@ async function main () {
     const safe = getAddress(await account.getAddress())
     if (options.to.toLowerCase() === safe.toLowerCase()) throw new Error('--to must differ from the Safe')
 
-    if (options.send) {
-      if (options.confirm?.toLowerCase() !== safe.toLowerCase()) throw new Error('--send requires --confirm with the exact Safe address')
+    if (options.send && options.confirm?.toLowerCase() !== safe.toLowerCase()) throw new Error('--send requires --confirm with the exact Safe address')
+    if (options.send || options.forkFund !== undefined) {
       const owner = await new WalletManagerEvm(seed, { provider: options.rpc }).getAccount(0)
-      const path = join(tmpdir(), `wdk-real-sell-${(await owner.getAddress()).toLowerCase()}.lock`)
-      try { mkdirSync(path); lockDir = path } catch (error) { throw new NotRunError(`not run: cannot acquire account lock (${error.code || 'failed'})`) }
       process.once('SIGINT', onInterrupt)
       process.once('SIGTERM', onTerminate)
+      for (const address of new Set([getAddress(await owner.getAddress()), safe])) {
+        locks.push(await acquireAccountLock({ chainId, account: address, script: 'bundler-send.mjs' }))
+      }
     }
 
     const token = options.native ? undefined : new Contract(options.token, ERC20_ABI, provider)
@@ -479,8 +483,9 @@ async function main () {
       recipientBalanceAfter: recipientAfter.toString()
     }))
   } catch (error) {
-    console.error((error instanceof NotRunError ? '' : 'bundler-send failed: ') + maskSensitiveText(error?.message ?? error, seed))
-    process.exitCode = error instanceof UsageError ? 2 : error instanceof NotRunError ? 3 : 1
+    const notRun = error instanceof NotRunError || error instanceof AccountLockError
+    console.error((notRun ? '' : 'bundler-send failed: ') + maskSensitiveText(error?.message ?? error, seed))
+    process.exitCode = error instanceof UsageError ? 2 : notRun ? 3 : 1
   } finally {
     provider?.destroy()
     try { releaseLock() } catch { console.error('bundler-send failed: lock cleanup failed'); process.exitCode ||= 1 }

@@ -5,6 +5,7 @@ import Big from 'big.js'
 import { ProviderError, ValueError } from '@tetherto/wdk-wallet/protocols'
 import { ProviderErrorReason } from '@tetherto/wdk-wallet'
 import { RATE_SIGNIFICANT_DIGITS } from './constants.js'
+import { numberText } from './json.js'
 
 // Keep arithmetic configuration independent of the application's Big constructor.
 const Decimal = Big()
@@ -16,10 +17,13 @@ export function unexpected (message = 'Unexpected DFX response', cause) {
 }
 
 export function decimal (value) {
-  if (typeof value !== 'string' || !/^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?$/.test(value)) {
+  const text = numberText(value)
+  const match = typeof text === 'string' && text.length <= 64 &&
+    /^-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE]([+-]?\d+))?(?![\s\S])/.exec(text)
+  if (!match || Math.abs(Number(match[1] ?? 0)) > 40) {
     throw unexpected('Invalid decimal in DFX response')
   }
-  return new Decimal(value)
+  return new Decimal(text)
 }
 
 export function minorUnits (value, decimals) {

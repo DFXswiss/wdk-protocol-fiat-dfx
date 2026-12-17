@@ -1,10 +1,8 @@
 // Copyright 2026 DFX AG
 // SPDX-License-Identifier: Apache-2.0
 
-import { constants, mkdirSync, rmdirSync } from 'node:fs'
+import { constants } from 'node:fs'
 import { open } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
 import {
   AbiCoder,
   Contract,
@@ -23,6 +21,7 @@ import {
 import { SafeAccountV0_3_0 } from 'abstractionkit'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import WalletManagerEvmErc4337, { WalletAccountReadOnlyEvmErc4337 } from '@tetherto/wdk-wallet-evm-erc-4337'
+import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -56,11 +55,11 @@ const coder = AbiCoder.defaultAbiCoder()
 const UNDEPLOYED_TRANSFER_GAS_ESTIMATE = 180_000n
 
 function parseArgs (args) {
-  const options = { rpc: undefined, token: DEFAULT_TOKEN, send: false, native: false, tokenProvided: false }
+  const options = { rpc: undefined, token: DEFAULT_TOKEN, send: false, native: false, tokenProvided: false, receiptTimeoutMinutes: '10' }
   const valued = new Map([
     ['--rpc', 'rpc'], ['--seed-file', 'seedFile'], ['--to', 'to'], ['--token', 'token'],
     ['--fork-fund', 'forkFund'], ['--confirm', 'confirm'],
-    ['--priority-fee-gwei', 'priorityFeeGwei']
+    ['--priority-fee-gwei', 'priorityFeeGwei'], ['--receipt-timeout-minutes', 'receiptTimeoutMinutes']
   ])
   const seen = new Set()
   for (let i = 0; i < args.length; i++) {
@@ -85,6 +84,10 @@ function parseArgs (args) {
     }
   }
   if (!options.rpc) throw new UsageError('Required argument missing: --rpc <url>')
+  options.receiptTimeoutMs = Number(options.receiptTimeoutMinutes) * 60_000
+  if (!/^[1-9]\d*$/.test(options.receiptTimeoutMinutes) || options.receiptTimeoutMs > 2_147_483_647) {
+    throw new UsageError('--receipt-timeout-minutes must be an integer from 1 to 35791')
+  }
   if (!options.to) throw new Error('Required argument missing: --to <address>')
   if (!isAddress(options.to)) throw new Error('--to must be a valid EVM address')
   if (!isAddress(options.token)) throw new Error('--token must be a valid EVM address')
@@ -190,15 +193,44 @@ function requireStatusOne (receipt, label) {
   if (!receipt || receipt.status !== 1) throw new Error(`${label} transaction failed (receipt status was not 1)`)
 }
 
+function acceptedHash (sent) {
+  if (typeof sent?.hash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(sent.hash)) throw new Error('RPC did not return a transaction hash')
+  return sent.hash
+}
+
+class ReceiptTimeout extends Error {
+  constructor (hash) {
+    super('Receipt deadline reached')
+    this.hash = hash
+  }
+}
+
+async function waitForReceipt (provider, hash, timeout) {
+  let timer
+  try {
+    const deadline = new Promise(resolve => { timer = setTimeout(resolve, timeout, null) })
+    const receipt = await Promise.race([provider.waitForTransaction(hash, 1, timeout), deadline])
+    if (receipt) return receipt
+  } catch (error) {
+    if (error.code !== 'TIMEOUT') throw error
+  } finally {
+    clearTimeout(timer)
+  }
+  throw new ReceiptTimeout(hash)
+}
+
 async function main () {
   let seed
   let provider
-  let lockDir = ''
+  const locks = []
+  let unresolved = false
   const releaseLock = () => {
-    if (lockDir) {
-      rmdirSync(lockDir)
-      lockDir = ''
+    if (unresolved) return
+    let failure
+    while (locks.length) {
+      try { locks.pop()() } catch (error) { failure ??= error }
     }
+    if (failure) throw failure
   }
   const onSignal = signal => {
     try { releaseLock() } catch { console.error('safe-rescue failed: lock cleanup failed') }
@@ -228,12 +260,13 @@ async function main () {
     const safeAccount = await safeManager.getAccount(0)
     const owner = getAddress(await ownerAccount.getAddress())
     const safe = getAddress(await safeAccount.getAddress())
-    if (options.send) {
-      if (options.confirm?.toLowerCase() !== safe.toLowerCase()) throw new Error('--send requires --confirm with the exact Safe address')
-      const path = join(tmpdir(), `wdk-real-sell-${owner.toLowerCase()}.lock`)
-      try { mkdirSync(path); lockDir = path } catch (error) { throw new NotRunError(`not run: cannot acquire account lock (${error.code || 'failed'})`) }
+    if (options.send && options.confirm?.toLowerCase() !== safe.toLowerCase()) throw new Error('--send requires --confirm with the exact Safe address')
+    if (options.send || options.forkFund !== undefined) {
       process.once('SIGINT', onInterrupt)
       process.once('SIGTERM', onTerminate)
+      for (const address of new Set([owner, safe])) {
+        locks.push(await acquireAccountLock({ chainId, account: address, script: 'safe-rescue.mjs' }))
+      }
     }
     const sendingSigner = getAddress(await ownerAccount.getAddress())
     const safeOwnerAccount = safeAccount._ownerAccount
@@ -362,8 +395,9 @@ async function main () {
         maxFeePerGas,
         maxPriorityFeePerGas: priorityFeeWei
       })
-      deploymentHash = sent.hash
-      deploymentReceipt = await provider.waitForTransaction(deploymentHash)
+      deploymentHash = acceptedHash(sent)
+      console.log(`Deployment transaction: ${deploymentHash}`)
+      deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs)
       requireStatusOne(deploymentReceipt, 'Safe deployment')
       let deployedCode = '0x'
       for (let attempt = 0; attempt < 10; attempt++) {
@@ -405,7 +439,9 @@ async function main () {
       maxFeePerGas,
       maxPriorityFeePerGas: priorityFeeWei
     })
-    const transferReceipt = await provider.waitForTransaction(transferSent.hash)
+    const transferHash = acceptedHash(transferSent)
+    console.log(`Transfer transaction: ${transferHash}`)
+    const transferReceipt = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs)
     requireStatusOne(transferReceipt, 'Safe asset transfer')
 
     const safeBalanceAfter = await readBalance(safe)
@@ -420,15 +456,14 @@ async function main () {
     const deploymentCost = deploymentReceipt
       ? await receiptCost(provider, deploymentHash, deploymentReceipt)
       : { l2: 0n, l1: 0n, total: 0n }
-    const transferCost = await receiptCost(provider, transferSent.hash, transferReceipt)
+    const transferCost = await receiptCost(provider, transferHash, transferReceipt)
     const actualGasCost = deploymentCost.total + transferCost.total
     const ownerEthSpent = ownerEthBefore - ownerEthAfter
     const maximumExpectedCost = estimatedTotalCost + actualGasCost
     if (ownerEthSpent < actualGasCost || ownerEthSpent > maximumExpectedCost) {
       throw new Error(`Owner ETH spent ${formatEther(ownerEthSpent)}; expected between receipt cost ${formatEther(actualGasCost)} and ${formatEther(maximumExpectedCost)}`)
     }
-    console.log(`Deployment transaction: ${deploymentHash ?? 'already deployed'}`)
-    console.log(`Transfer transaction: ${transferSent.hash}`)
+    if (!deploymentHash) console.log('Deployment transaction: already deployed')
     console.log(`Safe ${options.native ? 'ETH' : 'token'} balance after: ${formatUnits(safeBalanceAfter, decimals)} (expected 0)`)
     console.log(`Destination ${options.native ? 'ETH' : 'token'} balance after: ${formatUnits(destinationBalanceAfter, decimals)} (expected ${formatUnits(expectedDestinationBalance, decimals)})`)
     console.log(`L2 gas cost: ${formatEther(deploymentCost.l2 + transferCost.l2)} ETH`)
@@ -437,8 +472,11 @@ async function main () {
     console.log(`Unreported difference: ${formatEther(ownerEthSpent - actualGasCost)} ETH`)
     console.log(`Owner ETH spent: ${formatEther(ownerEthSpent)} ETH`)
   } catch (error) {
-    console.error((error instanceof NotRunError ? '' : 'safe-rescue failed: ') + maskSensitiveText(error?.message ?? error, seed))
-    process.exitCode = error instanceof UsageError ? 2 : error instanceof NotRunError ? 3 : 1
+    const notRun = error instanceof NotRunError || error instanceof AccountLockError
+    unresolved = error instanceof ReceiptTimeout
+    if (unresolved) console.error(`safe-rescue failed: receipt deadline reached for unresolved transaction ${error.hash}`)
+    else console.error((notRun ? '' : 'safe-rescue failed: ') + maskSensitiveText(error?.message ?? error, seed))
+    process.exitCode = error instanceof UsageError ? 2 : notRun ? 3 : unresolved ? 4 : 1
   } finally {
     provider?.destroy()
     try { releaseLock() } catch { console.error('safe-rescue failed: lock cleanup failed'); process.exitCode ||= 1 }

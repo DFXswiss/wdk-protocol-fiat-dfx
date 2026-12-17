@@ -106,8 +106,15 @@ function git (args) {
 }
 
 async function apiVersion () {
-  const response = await fetch(`${API}/version`)
-  return (await response.text()).trim()
+  const response = await fetch(`${API}/version`, { redirect: 'error', signal: AbortSignal.timeout(20_000) })
+  if (!response.ok) throw new Error(`/version returned HTTP ${response.status}`)
+  const body = await response.json()
+  const backend = body?.upstreams === undefined ? body : body.upstreams?.backend
+  if ((body?.upstreams !== undefined && backend?.status !== 'up') ||
+    typeof backend?.commit !== 'string' || !/^[0-9a-f]{40}$/i.test(backend.commit)) {
+    throw new Error('/version has no full backend commit')
+  }
+  return backend.commit
 }
 
 function preferred (rows) {

@@ -17,6 +17,8 @@ import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import { Contract, JsonRpcProvider, getAddress, id, parseUnits, zeroPadValue } from 'ethers'
 import { chromium } from 'playwright'
+import { numberText, parseNumbers } from '../src/json.js'
+import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -24,7 +26,7 @@ const API = 'https://api.dfx.swiss'
 const USDC = getAddress('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
 const TRANSFER = id('Transfer(address,address,uint256)')
 const secrets = []
-const state = { out: null, provider: null, wdk: null, retries: 0, explorerReloads: 0, lockHeld: false, lockDir: '', widgetOrigin: '' }
+const state = { out: null, provider: null, wdk: null, retries: 0, explorerReloads: 0, lockHeld: false, lockDir: '', widgetOrigin: '', accountLock: null }
 class UsageError extends Error {}
 class NotRunError extends Error {}
 
@@ -218,6 +220,9 @@ async function createPrivate (path) {
 }
 
 function releaseLocks (onError) {
+  if (state.accountLock) {
+    try { state.accountLock(); state.accountLock = null } catch (error) { onError(error) }
+  }
   if (state.lockHeld) {
     try {
       rmdirSync(state.lockDir)
@@ -384,9 +389,11 @@ async function backendDetail (session, externalId) {
   if (response.status === 401 || response.status === 403) return { expired: true }
   if (response.status === 404) return { missing: true }
   if (!response.ok) throw new Error(`Backend detail HTTP ${response.status}`)
-  const data = await response.json()
+  const text = await response.text()
+  const data = JSON.parse(text)
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid backend detail')
-  return { data }
+  const exact = parseNumbers(text)
+  return { data, inputAmount: numberText(exact.inputAmount), outputAmount: numberText(exact.outputAmount) }
 }
 
 function assertDetail (detail) {
@@ -399,24 +406,13 @@ function assertDetail (detail) {
 // new BigNumber(amount).precision(precision, BigNumber.ROUND_HALF_UP).
 // src/subdomains/core/history/mappers/transaction-dto.mapper.ts:66-67 writes that number.
 // rawUnits is the USDC transfer in 6 decimal places. The comparison uses integers only.
-function parseExactDecimal (value) {
-  let text
-  if (typeof value === 'string') text = value
-  else if (typeof value === 'number' && Number.isFinite(value)) text = JSON.stringify(value)
-  else return null
-  const match = /^(\d+)(?:\.(\d+))?(?:e([+-]?\d+))?$/i.exec(text)
+function amountInUnits (value, decimals) {
+  if (typeof value !== 'string' && typeof value !== 'number') return null
+  const text = String(value)
+  const match = /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(text)
   if (!match) return null
-  const fraction = match[2] || ''
-  const exponent = match[3] === undefined ? 0 : Number(match[3])
-  if (!Number.isSafeInteger(exponent)) return null
-  let coefficient = BigInt(match[1] + fraction)
-  let power = exponent - fraction.length
-  if (coefficient === 0n) return { coefficient: 0n, exponent: 0 }
-  while (coefficient % 10n === 0n) {
-    coefficient /= 10n
-    power += 1
-  }
-  return { coefficient, exponent: power }
+  if ((match[2]?.length ?? 0) > decimals) return null
+  return parseUnits(text, decimals)
 }
 
 function roundHalfUpSignificantDigits (rawUnits, decimals, digits) {
@@ -442,10 +438,9 @@ function roundHalfUpSignificantDigits (rawUnits, decimals, digits) {
 
 function transferMatchesFiveSignificantDigitsHalfUp (rawUnits, outputAmount) {
   if (typeof rawUnits !== 'bigint' || rawUnits <= 0n) return false
-  const output = parseExactDecimal(outputAmount)
-  if (!output) return false
+  const output = amountInUnits(outputAmount, 6)
   const rounded = roundHalfUpSignificantDigits(rawUnits, 6, 5)
-  return rounded.coefficient === output.coefficient && rounded.exponent === output.exponent
+  return rounded.coefficient * 10n ** BigInt(rounded.exponent + 6) === output
 }
 
 async function main () {
@@ -478,12 +473,21 @@ async function main () {
   state.wdk = new WDK(seed).registerWallet('base', manager, config).registerProtocol('base', 'dfx', DfxProtocol, { environment: 'production', network: 'base' })
   const account = await state.wdk.getAccount('base', Number(options.index))
   const address = getAddress(await account.getAddress())
+  if (options.confirm) {
+    state.accountLock = await acquireAccountLock({ chainId, account: address, script: 'real-buy.mjs' })
+  }
   const fiat = account.getFiatProtocol('dfx')
   if (!(fiat instanceof DfxProtocol)) throw new Error('DFX protocol unavailable')
   const fiatAmount = parseUnits(options.amount, 2)
   const quote = await fiat.quoteBuy({ cryptoAsset: options.asset, fiatCurrency: 'EUR', fiatAmount })
   emit({ step: 'quote', address, account: options.account, index: Number(options.index), cryptoAmount: quote.cryptoAmount, fiatAmount: quote.fiatAmount, fee: quote.fee, rate: quote.rate })
   if (!options.confirm) return
+  try {
+    const browser = await chromium.launch({ headless: true })
+    await browser.close()
+  } catch {
+    throw new NotRunError('not run: headless Chromium is unavailable')
+  }
   const head = git(['rev-parse', 'HEAD'])
   if (git(['status', '--porcelain']) !== '') throw new Error('the working tree is not clean, so the run would not belong to a commit')
   assertModuleCopy()
@@ -508,7 +512,7 @@ async function main () {
     state.widgetOrigin = url.origin
     session = url.searchParams.get('session')
     if (session) secrets.push(session, encodeURIComponent(session))
-    if (url.origin !== 'https://app.dfx.swiss' || url.pathname !== '/buy' || url.searchParams.get('external-transaction-id') !== externalId || !session || url.searchParams.get('asset-in') !== 'EUR' || url.searchParams.get('asset-out') !== options.asset || url.searchParams.get('blockchain') !== 'Base' || Number(url.searchParams.get('amount-in')) !== Number(options.amount)) throw new Error('Buy URL failed validation')
+    if (url.origin !== 'https://app.dfx.swiss' || url.pathname !== '/buy' || url.searchParams.get('external-transaction-id') !== externalId || !session || url.searchParams.get('asset-in') !== 'EUR' || url.searchParams.get('asset-out') !== options.asset || url.searchParams.get('blockchain') !== 'Base' || amountInUnits(url.searchParams.get('amount-in'), 2) !== fiatAmount) throw new Error('Buy URL failed validation')
     await urlFile.writeFile(result.buyUrl + '\n')
     await urlFile.sync()
   } finally { await urlFile.close() }
@@ -518,6 +522,7 @@ async function main () {
   let lastBackend = ''
   let backend
   let backendAtDetection
+  let backendAmounts
   let expired = false
   while (Date.now() < deadline) {
     let detail
@@ -534,6 +539,7 @@ async function main () {
       if (response.data) {
         if (!backendAtDetection) backendAtDetection = structuredClone(response.data)
         backend = structuredClone(response.data)
+        backendAmounts = { input: response.inputAmount, output: response.outputAmount }
       }
       const next = expired ? 'session expired' : response.missing ? 'not found' : String(response.data?.state ?? 'unknown')
       if (next !== lastBackend) { emit({ step: 'backend-status', status: next }); lastBackend = next }
@@ -543,7 +549,7 @@ async function main () {
   }
   if (lastModule !== 'completed') throw new Error('Purchase timed out')
   if (expired) throw new Error('Original session expired before backend evidence could be verified')
-  if (!backend || backend.type !== 'Buy' || backend.state !== 'Completed' || backend.inputAsset !== 'EUR' || Number(backend.inputAmount) !== Number(options.amount) || backend.outputAsset !== options.asset || backend.outputBlockchain !== 'Base' || backend.externalTransactionId !== externalId || typeof backend.uid !== 'string' || !backend.uid || typeof backend.outputTxId !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(backend.outputTxId)) throw new Error('Backend purchase evidence does not match')
+  if (!backend || backend.type !== 'Buy' || backend.state !== 'Completed' || backend.inputAsset !== 'EUR' || amountInUnits(backendAmounts.input, 2) !== fiatAmount || backend.outputAsset !== options.asset || backend.outputBlockchain !== 'Base' || backend.externalTransactionId !== externalId || typeof backend.uid !== 'string' || !backend.uid || typeof backend.outputTxId !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(backend.outputTxId)) throw new Error('Backend purchase evidence does not match')
   const receipt = await state.provider.getTransactionReceipt(backend.outputTxId)
   if (!receipt || receipt.status !== 1 || receipt.hash.toLowerCase() !== backend.outputTxId.toLowerCase() || receipt.blockNumber <= block) throw new Error('Payout receipt missing, failed or predates baseline')
   const toTopic = zeroPadValue(address, 32).toLowerCase()
@@ -551,7 +557,7 @@ async function main () {
   if (logs.length !== 1 || !/^0x[0-9a-fA-F]{64}$/.test(logs[0].data)) throw new Error('Expected exactly one token Transfer to the account')
   const amount = BigInt(logs[0].data)
   if (amount <= 0n) throw new Error('Transfer amount is not positive')
-  if (!transferMatchesFiveSignificantDigitsHalfUp(amount, backend.outputAmount)) throw new Error('Transfer amount does not match backend outputAmount')
+  if (!transferMatchesFiveSignificantDigitsHalfUp(amount, backendAmounts.output)) throw new Error('Transfer amount does not match backend outputAmount')
   const [prior, after] = await Promise.all([
     readAtBlock(receipt.blockNumber - 1, () => token.balanceOf(address, { blockTag: receipt.blockNumber - 1 })),
     readAtBlock(receipt.blockNumber, () => token.balanceOf(address, { blockTag: receipt.blockNumber }))
@@ -603,7 +609,7 @@ async function main () {
 }
 
 try { await main() } catch (error) {
-  const code = error instanceof UsageError ? 2 : error instanceof NotRunError ? 3 : 1
+  const code = error instanceof UsageError ? 2 : error instanceof NotRunError || error instanceof AccountLockError ? 3 : 1
   try { emit({ step: 'error', error: redact(error?.message ?? error), exitCode: code }) } catch { process.stdout.write(JSON.stringify({ step: 'error', error: 'Output failed', exitCode: code }) + '\n') }
   process.exitCode = code
 } finally {

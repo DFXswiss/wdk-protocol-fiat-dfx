@@ -8,7 +8,7 @@
       "component": "DFX HTTP API",
       "status": "fake — injected responses",
       "statusKind": "fake",
-      "mechanism": "[ref 0] builds one response object per method and path and passes that function to DfxProtocol as fetch. [ref 1] also replaces globalThis.fetch for the file. In the library, [ref 2] uses the supplied fetch or globalThis.fetch, and [ref 3] sends production calls to https://api.dfx.swiss. The hand-built account and the fixed signature inside [ref 0] have their own entries.",
+      "mechanism": "[ref 0] builds one response object per method and path and passes that function to DfxProtocol as fetch. [ref 1] also replaces globalThis.fetch for the file. In the library, [ref 2] uses the supplied fetch or globalThis.fetch, and [ref 3] sends production calls to https://api.dfx.swiss. The hand-built account and the fixed signature inside [ref 0] have their own entries. [ref 4] supplies synthetic redirect metadata to check that the module refuses to read that response body.",
       "insteadOf": "the DFX API",
       "doesNotProve": "A green run does not prove that the DFX API accepts these requests or returns these bodies.",
       "refs": [
@@ -52,6 +52,17 @@
           "file": "src/dfx-client.js",
           "anchor": [
             "this._base = config.environment === 'local' ? config.apiUrl : config.environment === 'sandbox' ? 'https://dev.api.dfx.swiss' : 'https://api.dfx.swiss'"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "tests/dfx-protocol.test.js",
+          "anchor": [
+            "const { protocol } = setup({ network: 'ethereum' }, { 'POST /v1/auth': { ...flags, text: bodyTextMock } })"
           ],
           "span": 1,
           "style": {

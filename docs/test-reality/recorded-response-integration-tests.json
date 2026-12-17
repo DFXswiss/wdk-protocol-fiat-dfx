@@ -1,6 +1,6 @@
 {
   "title": "Recorded-response integration tests",
-  "scope": "tests/integration/ drives the module through a server on 127.0.0.1. Catalog, quote and challenge bodies come from the sandbox recording. Sign-in tokens, one completed-detail probe, and the login, missing-token and unknown-token bodies built by the server do not. Expired-detail and failed-widget-login bodies are returned by the test fetch, not by that server.",
+  "scope": "tests/integration/ drives the module through a server on 127.0.0.1. Catalog, quote and challenge bodies come from the sandbox recording. Sign-in tokens, one completed-detail probe, and the login, missing-token and unknown-token bodies built by the server do not. The replay server can force detail-token expiry. Other expired-detail and failed-widget-login responses come from the test fetch.",
   "entries": [
     {
       "heading": null,
@@ -8,7 +8,7 @@
       "component": "DFX HTTP API",
       "status": "fake — recorded sandbox responses played by a local server",
       "statusKind": "fake",
-      "mechanism": "[ref 0] loads tests/integration/fixtures/sandbox.json. [ref 1] is the recording time in that file. [ref 2] listens on 127.0.0.1. [ref 3] rejects a request that is not in the recording.",
+      "mechanism": "[ref 0] loads tests/integration/fixtures/sandbox.json. [ref 1] is the recording time in that file. [ref 2] listens on 127.0.0.1. [ref 3] rejects a request that is not in the recording. [ref 4] directs the sandbox request to the loopback server and returns a response with its HTTP body and status and no network URL.",
       "insteadOf": "the live DFX API as it answers today",
       "doesNotProve": "A green run does not prove that the live DFX API still returns these bodies.",
       "refs": [
@@ -51,6 +51,19 @@
             "if (!entry) throw new Error(`Unrecorded DFX request: ${request.method} ${request.url} body=${body}`)"
           ],
           "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "tests/integration/helpers.js",
+          "anchor": [
+            "const response = await globalThis.fetch(`${origin}${target.pathname}${target.search}`, init)",
+            "// The replay fetch supplies the response for the requested sandbox URL.",
+            "return new Response(response.body, {"
+          ],
+          "span": 3,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -103,7 +116,7 @@
       "component": "DFX authentication and transaction-detail errors",
       "status": "fake — synthesized by the replay server",
       "statusKind": "fake",
-      "mechanism": "[ref 0] answers a rejected login with a local 401 or 400 body. [ref 1] answers the missing-token fault with HTTP 201 and an empty object, and the comment marks that response as not a recorded success. [ref 2] answers an unknown detail token with a local 401. This server does not build the expired-detail or failed-widget-login responses. The tests return those.",
+      "mechanism": "[ref 0] answers a rejected login with a local 401 or 400 body. [ref 1] answers the missing-token fault with HTTP 201 and an empty object, and the comment marks that response as not a recorded success. [ref 2] answers an unknown detail token with a local 401. The expiry fault invalidates tokens in the replay server, and the tests also inject selected expiry and widget-login responses. The expiry entry describes both mechanisms.",
       "insteadOf": "error bodies returned by the live DFX API",
       "doesNotProve": "A green run does not prove that the live DFX API returns these error bodies.",
       "refs": [
@@ -156,11 +169,11 @@
       "heading": null,
       "headingLevel": null,
       "component": "Expired transaction-detail session",
-      "status": "fake — the test fetch returns HTTP 401",
+      "status": "fake — the test fetch returns HTTP 401 and the replay server clears its tokens",
       "statusKind": "fake",
-      "mechanism": "[ref 0] waits until two detail requests present the first bearer token, then returns HTTP 401 and { message: 'Expired detail session' } instead of the replay response. [ref 1] returns that same status and body for a detail request whose bearer token is the one the test has marked rejected, after optionally waiting for the test to release it. [ref 2] only records each request and then forwards it to the replay server, or to the fetch the test passed in. [ref 3] forwards the replay response and, for one detail call, waits before returning that same response. [ref 2] and [ref 3] are not stand-ins.",
-      "insteadOf": "an HTTP 401 from the DFX API for an expired session",
-      "doesNotProve": "A green run does not prove that the DFX API reports an expired session with this body.",
+      "mechanism": "[ref 0] waits until two detail requests present the first bearer token, then returns HTTP 401 and { message: 'Expired detail session' } instead of the replay response. [ref 1] returns that same status and body for a detail request whose bearer token is the one the test has marked rejected, after optionally waiting for the test to release it. [ref 2] only records each request and then forwards it to the replay server, or to the fetch the test passed in. [ref 3] forwards the replay response and, for one detail call, waits before returning that same response. [ref 2] and [ref 3] are not stand-ins. [ref 4] clears the replay server’s tokens before it validates the detail request. [ref 5] configures two forced expirations to check that the next lookup signs in again.",
+      "insteadOf": "the DFX API’s own session lifetime, invalidation and HTTP 401 response for an expired token",
+      "doesNotProve": "A green run does not prove the live session lifetime, invalidation behavior or expiry response body.",
       "refs": [
         {
           "file": "tests/integration/module.test.js",
@@ -225,6 +238,32 @@
             "return result"
           ],
           "span": 7,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "tests/integration/dfx-server.js",
+          "anchor": [
+            "if (faults.expireDetails > 0) {",
+            "--faults.expireDetails",
+            "tokens.clear()",
+            "}"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "tests/integration/module.test.js",
+          "anchor": [
+            "test('authenticates again on the next lookup after the renewed token also receives HTTP 401', async () => {",
+            "await resetServer({ expireDetails: 2, completedDetail: true })"
+          ],
+          "span": 2,
           "style": {
             "kind": "abs",
             "backtick": true

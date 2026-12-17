@@ -1,6 +1,6 @@
 {
   "title": "Sale in a wallet user interface",
-  "scope": "e2e/wallet-ui/ runs two targets from the patched starter wallet. The default target sells 1 USDT or 0.0001 ETH on Sepolia. --target production-polygon sells the given USDT amount on Polygon against the production API [ref 2] and binds the runner protocol to environment production [ref 3]. The runner reads the transaction list [ref 0] and keeps the row whose inputTxId is that hash [ref 1]. It does not send the hash in that request. The chain transfer, the wallet send and that recognition are executed. On the default target the entries are the stand-ins around them, except the bank payout, which is switched off. --target production-polygon uses the production API and the account holder's saved bank account [ref 4]; the patched wallet, Maestro, the simulator and the switched-off bank payout remain. The runner also has a purchase mode (--buy) [ref 5] and a read-only rehearsal (--rehearse) [ref 6].",
+  "scope": "e2e/wallet-ui/ runs two targets from the patched starter wallet. The default target sells 1 USDT or 0.0001 ETH on Sepolia. --target production-polygon sells the given USDT amount on Polygon against the production API [ref 2] and binds the runner protocol to environment production [ref 3]. The runner reads the transaction list [ref 0] and keeps the row whose inputTxId is that hash [ref 1]. It does not send the hash in that request. The chain transfer, the wallet send and that recognition are executed. --target production-polygon uses the production API and the account holder's saved bank account [ref 4] with the same patched wallet, Maestro and simulator. On both targets observation of the sale ends at booking (PayoutInProgress or Completed). The bank payout is not observed. The runner also has a purchase mode (--buy) [ref 5] and a read-only rehearsal (--rehearse) [ref 6].",
   "refs": [
     {
       "file": "e2e/wallet-ui/run-sale.mjs",
@@ -359,9 +359,46 @@
     {
       "heading": null,
       "headingLevel": null,
+      "component": "Sale deposit address before wallet confirmation",
+      "status": "real — DFX payment information and the wallet clipboard",
+      "statusKind": "real",
+      "mechanism": "[ref 0] requests payment information for the chosen asset, amount and payout account using the runner session. This call creates a DFX transaction request before a transfer is made. [ref 1] matches the full API address to the normalized clipboard address and records that API address before flow 2.",
+      "insteadOf": "The widget obtains payment information from the same API. The runner makes an additional request to independently check the recipient.",
+      "doesNotProve": "A successful address comparison does not prove that the wallet sent a transaction.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const response = await fetch(`${apiOrigin()}/v1/sell/paymentInfos`, {",
+            "method: 'PUT',"
+          ],
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const address = getAddress(info.depositAddress)",
+            "if (address !== clipboardAddress) throw new Error()",
+            "state.evidence.apiDepositAddress = address"
+          ],
+          "span": 3,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
       "component": "Bank payout of the sale",
-      "status": "switched off — the runner stops at PayoutInProgress or Completed",
-      "statusKind": "switched-off",
+      "status": "not observed — the runner stops observing at PayoutInProgress or Completed",
+      "statusKind": "mixed",
       "mechanism": "[ref 0] checks the booked payout and returns when the sale row is PayoutInProgress or Completed. The runner does not read a bank debit.",
       "insteadOf": "a bank transfer of the fiat amount to the payout account",
       "doesNotProve": "A green run does not prove that a bank paid the fiat amount.",

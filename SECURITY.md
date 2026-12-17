@@ -18,6 +18,7 @@ account. It does not access private keys or seeds, custody funds, or perform KYC
 Session tokens remain in instance memory and are included in the generated widget
 URL. Do not log, persist or share those URLs. The caller must bind the account to
 the correct constructor network and supply a trusted fetch implementation.
+If a runtime ignores the redirect option, it may already have forwarded the request body before the response origin check rejects it.
 
 An instance keeps its DFX access token in memory and reuses it until an
 authenticated detail request returns HTTP 401 or the instance is dropped; it

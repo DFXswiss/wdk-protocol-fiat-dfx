@@ -5,12 +5,17 @@ import { readFile } from 'node:fs/promises'
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from '@jest/globals'
 import { NoSuchElementError, ProviderError, ValueError } from '@tetherto/wdk-wallet/protocols'
 import DfxProtocol from '../../index.js'
-import { expectRequests, failure, httpRequest, response } from '../helpers.js'
+import { expectRequests, failure, httpRequest as requestFixture, response } from '../helpers.js'
 import {
   accountFixture, challengeMessage, DummyFirstSignature, DummySmartAccount, DUMMY_SMART_ADDRESS,
   DUMMY_TOKEN, EXTERNAL_TRANSACTION_ID, LOCAL_CONFIG, PAIR, resetServer,
   serverControl, UID
 } from './helpers.js'
+
+function httpRequest (...args) {
+  const [url, init] = requestFixture(...args)
+  return [url, { ...init, redirect: 'error' }]
+}
 
 describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
   const accounts = []

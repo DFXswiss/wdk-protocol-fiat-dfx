@@ -1,16 +1,14 @@
 appId: io.tether.wdk.starter.reactnative
 ---
-# Part 2 runs only after the runner has confirmed that the simulator clipboard
-# holds a 20-byte address. DEP_HEAD and DEP_TAIL are the ends of that address.
+# Part 2 enters the clipboard address the runner matched against the DFX API.
+# DEP_HEAD and DEP_TAIL are the ends shown in the review screen.
 - tapOn:
     id: "send-entry"
 - tapOn:
     id: "${ASSET_TESTID}"
 - tapOn:
     id: "send-recipient"
-- longPressOn:
-    id: "send-recipient"
-- tapOn: "Paste"
+- inputText: "${DEP_ADDRESS}"
 - tapOn:
     id: "send-amount"
 - inputText: "${AMOUNT_TEXT}"

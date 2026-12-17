@@ -171,7 +171,7 @@ index 0000000..ec2d8fa
 +}
 diff --git a/src/app/buy/index.tsx b/src/app/buy/index.tsx
 new file mode 100644
-index 0000000..a08e4b4
+index 0000000..ac5e7c6
 --- /dev/null
 +++ b/src/app/buy/index.tsx
 @@ -0,0 +1,122 @@
@@ -320,10 +320,10 @@ index 0000000..ec2d8fa
 +}
 diff --git a/src/app/sell/index.tsx b/src/app/sell/index.tsx
 new file mode 100644
-index 0000000..a08e4b4
+index 0000000..4fd5176
 --- /dev/null
 +++ b/src/app/sell/index.tsx
-@@ -0,0 +1,120 @@
+@@ -0,0 +1,123 @@
 +import React, { useEffect, useRef, useState } from 'react';
 +import { View } from 'react-native';
 +import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -375,12 +375,15 @@ index 0000000..a08e4b4
 +  const router = useRouter();
 +  const params = useLocalSearchParams<{ asset?: string | string[]; amount?: string | string[] }>();
 +  const sellEth = params.asset === 'ETH';
++  const supportedAsset = params.asset === undefined || params.asset === 'USDT' || sellEth;
 +  const parsedAmount = parseBaseUnits(params.amount);
-+  const blocked = sellEth && DFX_BINDING.target === 'production-polygon'
-+    ? 'No native ETH sale on Polygon'
-+    : parsedAmount === null
-+      ? 'Amount must be a positive safe integer in base units'
-+      : null;
++  const blocked = !supportedAsset
++    ? 'Unsupported asset'
++    : sellEth && DFX_BINDING.target === 'production-polygon'
++      ? 'No native ETH sale on Polygon'
++      : parsedAmount === null
++        ? 'Amount must be a positive safe integer in base units'
++        : null;
 +  const cryptoAmount = typeof parsedAmount === 'number'
 +    ? parsedAmount
 +    : sellEth
