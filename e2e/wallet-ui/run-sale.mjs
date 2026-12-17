@@ -20,10 +20,11 @@ import { stripVTControlCharacters } from 'node:util'
 import DfxProtocol from '@dfx.swiss/wdk-protocol-fiat-dfx'
 import WDK from '@tetherto/wdk'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
-import { Contract, Interface, JsonRpcProvider, formatUnits, getAddress, parseUnits } from 'ethers'
+import { Contract, Interface, JsonRpcProvider, ZeroAddress, getAddress, parseUnits } from 'ethers'
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../../src/constants.js'
-import { acquireAccountLock, AccountLockError } from '../account-lock.mjs'
+import { numberText, parseNumbers } from '../../src/json.js'
+import { acquireAccountLock, AccountLockError, simulatorLockPath, trackSend } from '../account-lock.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const flowDir = fileURLToPath(new URL('./flow', import.meta.url))
@@ -42,6 +43,7 @@ const ARCHIVE_RPC = 'https://polygon.gateway.tenderly.co'
 const BASELINE_SOURCE = 'archive block-1 via polygon.gateway.tenderly.co'
 const PURCHASE_BASELINE_SOURCE = 'preflight latest; archive block-1 and block via polygon.gateway.tenderly.co'
 const BUNDLE_ID = 'io.tether.wdk.starter.reactnative'
+const send = trackSend()
 const CHAIN_ID = 11155111n
 const PRODUCTION_CHAIN_ID = 137n
 const USDT = getAddress('0xaa8e23fb1079ea71e0a56f48a2aa51851d8433d0')
@@ -89,14 +91,14 @@ const HASH_SHORT = 10
 const SALE_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
-  'account', 'depositAddress', 'apiDepositAddress', 'ibanCountryAndClearing', 'asset', 'mode', 'hash', 'block', 'gasUsed', 'fee',
+  'account', 'depositAddress', 'apiDepositAddress', 'sellRouteId', 'ibanCountryAndClearing', 'asset', 'mode', 'hash', 'block', 'gasUsed', 'fee',
   'balances', 'walletConfirmations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
 const PRODUCTION_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
-  'account', 'depositAddress', 'apiDepositAddress', 'ibanCountryAndClearing', 'asset', 'mode',
+  'account', 'depositAddress', 'apiDepositAddress', 'sellRouteId', 'ibanCountryAndClearing', 'asset', 'mode',
   'userOperationHash', 'hash', 'block', 'paymaster', 'actualGasCost', 'actualGasUsed', 'feePaidBy', 'bundlerHost', 'polBalance',
   'balances', 'walletConfirmations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
@@ -150,7 +152,7 @@ const SALE_NOT_REHEARSED = [
 const REJECT_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
-  'account', 'depositAddress', 'apiDepositAddress', 'ibanCountryAndClearing', 'asset', 'mode', 'observation', 'nonce',
+  'account', 'depositAddress', 'apiDepositAddress', 'sellRouteId', 'ibanCountryAndClearing', 'asset', 'mode', 'observation', 'nonce',
   'balances', 'walletConfirmations', 'backend', 'backendReads', 'rpcReadRetries', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
@@ -299,10 +301,14 @@ function git (args) {
   }).trim()
 }
 
-function assertTrackedInputs (head) {
+function assertVisibleIndex () {
   const entries = git(['ls-files', '-v', '-z']).split('\0')
   const hidden = entries.find(entry => /^[Sa-z] /.test(entry))
   if (hidden) throw new NotRunError(`not run: Git index hides ${hidden.slice(2)}`)
+}
+
+function assertTrackedInputs (head) {
+  assertVisibleIndex()
   let flowEntries
   try {
     flowEntries = readdirSync(flowDir, { recursive: true, withFileTypes: true })
@@ -473,10 +479,11 @@ function explorerOrigin () {
   return productionTarget() ? PRODUCTION_EXPLORER : EXPLORER
 }
 
-function scaled6 (text) {
-  const [whole, frac = ''] = text.split('.')
-  if (frac.length > 6 && !/^0+$/.test(frac.slice(6))) return null
-  return BigInt(`${whole}${frac.slice(0, 6).padEnd(6, '0')}`)
+function amountInUnits (value, decimals) {
+  const text = numberText(value)
+  const match = typeof text === 'string' && /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(text)
+  if (!match || (match[2]?.length ?? 0) > decimals) return null
+  return parseUnits(text, decimals)
 }
 
 // Backend Util.roundReadable → roundByPrecision(amount, 5), ROUND_HALF_UP.
@@ -496,28 +503,8 @@ function roundedSaleBase (base) {
 }
 
 function amountCents (value) {
-  const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : typeof value === 'string' ? value.trim() : ''
-  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(text)) return null
-  const [whole, frac = ''] = text.split('.')
-  if (frac.length > 2 && !/^0+$/.test(frac.slice(2))) return null
-  const cents = Number(whole) * 100 + Number((frac + '00').slice(0, 2))
-  if (!Number.isSafeInteger(cents)) return null
-  return cents
-}
-
-function amountIsSale (value) {
-  const expected = roundedSaleBase(state.options.amountBase)
-  if (typeof value === 'string') {
-    const text = value.trim()
-    if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(text)) return false
-    return scaled6(text) === expected
-  }
-  if (typeof value === 'number' && Number.isFinite(value)) {
-    const text = String(value)
-    if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(text)) return false
-    return scaled6(text) === expected
-  }
-  return false
+  const cents = amountInUnits(value, 2)
+  return cents !== null && cents <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(cents) : null
 }
 
 function assertRehearseUsage (options) {
@@ -700,9 +687,9 @@ async function readPrivateFile (path) {
 
 function takeLock (dir) {
   try {
-    mkdirSync(dir)
+    mkdirSync(dir, { mode: 0o700 })
   } catch (error) {
-    if (error.code === 'EEXIST') throw new NotRunError('not run: wallet locked')
+    if (error.code === 'EEXIST') throw new NotRunError(`not run: simulator lock ${dir} is held`)
     throw new NotRunError(`not run: cannot create lock (${error.code || 'failed'})`)
   }
   state.lockHeld = true
@@ -717,9 +704,27 @@ function isLagging (error) {
     if (!item || typeof item !== 'object' || seen.has(item)) continue
     seen.add(item)
     if (item.code === -32001 || (typeof item.message === 'string' && /(?:block|header) not found/i.test(item.message))) return true
-    pending.push(item.error, item.info)
+    pending.push(item.error, item.info, item.cause)
   }
   return false
+}
+
+async function readBeforeDeadline (deadline, read) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new Error('RPC read deadline reached')
+  const signal = AbortSignal.timeout(remaining)
+  let onAbort
+  const timeout = new Promise((resolve, reject) => {
+    onAbort = () => reject(signal.reason)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    const result = await Promise.race([read(), timeout])
+    if (Date.now() >= deadline) throw new Error('RPC read deadline reached')
+    return result
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
 }
 
 async function readAtBlock (blockNumber, read) {
@@ -727,7 +732,7 @@ async function readAtBlock (blockNumber, read) {
   const deadline = Date.now() + 60_000
   while (true) {
     try {
-      return await read()
+      return await readBeforeDeadline(deadline, read)
     } catch (error) {
       if (!isLagging(error) || Date.now() + 2_000 >= deadline) throw error
       await delay(2_000)
@@ -1396,6 +1401,7 @@ async function runFlow (file, env, secrets) {
       }
     } catch (error) {
       if (error instanceof CheckError) throw error
+      send.noteError(error)
       const unpaid = purchaseMode() ? 'nothing paid' : 'nothing sent'
       const step = state.evidence.depositAddress && confirmationCount(result.stdout) === 1 ? undefined : state.failedStep
       throw new CheckError('screenshots', `screenshot could not be staged${state.evidence.depositAddress ? '' : `; ${unpaid}`}`, step)
@@ -1441,7 +1447,8 @@ function clearClipboard () {
       } catch {}
     }
     state.evidence.clipboardCleared = false
-    throw new CheckError('clipboard', 'the simulator clipboard could not be cleared and may still hold the seed; clear it by hand')
+    const payment = state.options?.buy ? 'do not make any payment. ' : ''
+    throw new CheckError('clipboard', `${payment}the simulator clipboard may still hold the seed and must be cleared by hand`)
   })()
   return state.clipboardPromise
 }
@@ -1520,28 +1527,68 @@ async function readSuccessHash () {
   let tree
   try {
     tree = JSON.parse(result.stdout.slice(openAt, closeAt + 1))
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('hash', 'hierarchy was not JSON')
   }
   const hashes = new Set()
   walkHierarchy(tree, hashes, false)
+  for (const hash of hashes) send.noteHash(hash)
   if (hashes.size !== 1) throw new CheckError('hash', `found ${hashes.size} hashes`)
   return [...hashes][0]
 }
 
-async function readReceipt (provider, hash) {
+async function rpcResult (url, method, hash, deadline, maxTimeout) {
+  const endpoint = new URL(url)
+  const headers = { 'content-type': 'application/json', accept: 'application/json' }
+  if (endpoint.username || endpoint.password) {
+    const user = decodeURIComponent(endpoint.username)
+    const password = decodeURIComponent(endpoint.password)
+    headers.authorization = `Basic ${Buffer.from(`${user}:${password}`).toString('base64')}`
+    endpoint.username = ''
+    endpoint.password = ''
+  }
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new Error('receipt deadline reached')
+  const response = await fetch(endpoint, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [hash] }),
+    redirect: 'error',
+    signal: AbortSignal.timeout(Math.min(remaining, maxTimeout))
+  })
+  if (!response.ok) throw new Error('receipt request failed')
+  const body = await response.json()
+  if (Date.now() >= deadline) throw new Error('receipt deadline reached')
+  if (!body || body.error || !Object.hasOwn(body, 'result')) {
+    throw new Error('RPC returned no receipt result', { cause: body?.error })
+  }
+  return body.result
+}
+
+async function readReceipt (hash) {
   const deadline = Date.now() + 60_000
+  const rpc = state.options.rehearse && !state.options.buy ? ARCHIVE_RPC : state.options.rpc
   while (true) {
     let raw
     try {
-      raw = await provider.send('eth_getTransactionReceipt', [hash])
+      raw = await rpcResult(rpc, 'eth_getTransactionReceipt', hash, deadline, 60_000)
     } catch (error) {
+      send.noteError(error)
       if (!isLagging(error) || Date.now() + 2_000 >= deadline) throw new CheckError('receipt', 'receipt read failed')
       await delay(2_000)
       state.rpcReadRetries++
       continue
     }
-    if (raw) return raw
+    if (raw) {
+      if (typeof raw.transactionHash !== 'string' || raw.transactionHash.toLowerCase() !== hash.toLowerCase()) {
+        throw new CheckError('receipt', 'transaction hash does not match')
+      }
+      if (!Array.isArray(raw.logs) || raw.logs.some(log => log?.removed === true)) {
+        throw new CheckError('receipt', 'receipt has missing or removed logs')
+      }
+      return raw
+    }
     if (Date.now() + 2_000 >= deadline) throw new CheckError('receipt', 'no receipt')
     await delay(2_000)
     state.rpcReadRetries++
@@ -1551,24 +1598,17 @@ async function readReceipt (provider, hash) {
 async function readUserOperationReceipt (hash) {
   const deadline = Date.now() + 180_000
   while (true) {
-    let body
+    let receipt
     try {
-      const response = await fetch(state.bundlerUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', accept: 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_getUserOperationReceipt', params: [hash] }),
-        redirect: 'error',
-        signal: AbortSignal.timeout(20_000)
-      })
-      if (!response.ok) throw new Error('http')
-      body = await response.json()
-    } catch {
+      receipt = await rpcResult(state.bundlerUrl, 'eth_getUserOperationReceipt', hash, deadline, 20_000)
+    } catch (error) {
+      send.noteError(error)
       if (Date.now() + 2_000 >= deadline) throw new CheckError('userop-receipt', 'user operation receipt read failed')
       await delay(2_000)
       state.rpcReadRetries++
       continue
     }
-    if (body && body.result) return body.result
+    if (receipt) return receipt
     if (Date.now() + 2_000 >= deadline) throw new CheckError('userop-receipt', 'no user operation receipt')
     await delay(2_000)
     state.rpcReadRetries++
@@ -1581,8 +1621,9 @@ function addressFromTopic (topic, failedCheck) {
 }
 
 async function checkChain (prelude, hash, depositAddress) {
-  const raw = await readReceipt(prelude.provider, hash)
+  const raw = await readReceipt(hash)
   const status = quantity(raw.status, 'receipt-status')
+  send.finish(status)
   if (status !== 1n) throw new CheckError('receipt-status', `status is ${status}`)
   let from
   try {
@@ -1700,21 +1741,14 @@ function userOperationLogs (raw, userOpHash, eventTopic) {
 async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   const amount = state.options.amountBase
   const userOp = await readUserOperationReceipt(userOpHash)
-  if (userOp.success !== true) throw new CheckError('userop-success', 'user operation success is not true')
-  let sender
-  try {
-    sender = getAddress(userOp.sender)
-  } catch {
-    throw new CheckError('userop-sender', 'sender is not an address')
-  }
-  if (sender !== prelude.account) throw new CheckError('userop-sender', 'sender is not the account')
   const txHashRaw = userOp.receipt && userOp.receipt.transactionHash
   if (typeof txHashRaw !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(txHashRaw)) {
     throw new CheckError('userop-receipt', 'user operation receipt has no transaction hash')
   }
   const txHash = txHashRaw.toLowerCase()
+  send.noteHash(txHash)
   state.evidence.hash = txHash
-  const raw = await readReceipt(prelude.provider, txHash)
+  const raw = await readReceipt(txHash)
   const status = quantity(raw.status, 'receipt-status')
   if (status !== 1n) throw new CheckError('receipt-status', `status is ${status}`)
   const iface = new Interface([USER_OP_EVENT_ABI])
@@ -1724,10 +1758,26 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   let decoded
   try {
     decoded = iface.parseLog({ topics: eventLog.topics, data: eventLog.data })
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('userop-event', 'UserOperationEvent did not decode')
   }
-  if (!decoded || decoded.args.success !== true) throw new CheckError('userop-event', 'UserOperationEvent success is not true')
+  if (!decoded) throw new CheckError('userop-event', 'UserOperationEvent did not decode')
+  if (getAddress(decoded.args.sender) !== prelude.account) {
+    throw new CheckError('userop-sender', 'sender is not the account')
+  }
+  const eventSuccess = decoded.args.success
+  send.finish(status)
+  let sender
+  try {
+    sender = getAddress(userOp.sender)
+  } catch (error) {
+    send.noteError(error)
+    throw new CheckError('userop-sender', 'sender is not an address')
+  }
+  if (sender !== prelude.account) throw new CheckError('userop-sender', 'sender is not the account')
+  if (userOp.success !== true) throw new CheckError('userop-success', 'user operation success is not true')
+  if (eventSuccess !== true) throw new CheckError('userop-event', 'UserOperationEvent success is not true')
   let paymaster
   try {
     paymaster = getAddress(decoded.args.paymaster)
@@ -1737,15 +1787,7 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   if (paymaster === getAddress('0x0000000000000000000000000000000000000000')) {
     throw new CheckError('userop-event', 'paymaster is zero')
   }
-  // The account that sends is not the paymaster, and a paymaster is a contract.
-  let eventSender
-  try {
-    eventSender = getAddress(decoded.args.sender)
-  } catch {
-    throw new CheckError('userop-event', 'sender is not an address')
-  }
-  if (eventSender !== prelude.account) throw new CheckError('userop-event', 'event sender is not the account')
-  if (paymaster === eventSender) {
+  if (paymaster === prelude.account) {
     throw new CheckError('userop-event', 'paymaster is the sender or the account')
   }
   const actualGasCost = decoded.args.actualGasCost
@@ -1781,6 +1823,11 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   if (accountUsdtBefore - accountUsdtAfter !== amount) {
     throw new CheckError('balance-account-usdt', 'account USDT balance did not fall by the sale amount')
   }
+  const depositUsdtBefore = await tokenBalanceAt(prelude, depositAddress, block - 1, 'balance-deposit-usdt')
+  const depositUsdtAfter = await tokenBalanceAt(prelude, depositAddress, block, 'balance-deposit-usdt')
+  if (depositUsdtAfter - depositUsdtBefore !== amount) {
+    throw new CheckError('balance-deposit-usdt', 'deposit USDT balance did not rise by the sale amount')
+  }
   const accountPolBefore = await etherBalanceAt(prelude, prelude.account, block - 1, 'balance-account-pol')
   const accountPolAfter = await etherBalanceAt(prelude, prelude.account, block, 'balance-account-pol')
   if (accountPolBefore !== accountPolAfter) {
@@ -1793,23 +1840,27 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   state.evidence.feePaidBy = 'paymaster'
   state.evidence.balances = [
     { address: prelude.account, asset: 'USDT', before: accountUsdtBefore.toString(), after: accountUsdtAfter.toString() },
-    { address: prelude.account, asset: 'POL', before: accountPolBefore.toString(), after: accountPolAfter.toString() }
+    { address: prelude.account, asset: 'POL', before: accountPolBefore.toString(), after: accountPolAfter.toString() },
+    { address: depositAddress, asset: 'USDT', before: depositUsdtBefore.toString(), after: depositUsdtAfter.toString() }
   ]
 }
 
-async function readTransaction (provider, hash) {
+async function readTransaction (hash) {
   const deadline = Date.now() + 60_000
   while (true) {
     let tx
     try {
-      tx = await provider.getTransaction(hash)
+      tx = await rpcResult(state.options.rpc, 'eth_getTransactionByHash', hash, deadline, 60_000)
     } catch (error) {
       if (!isLagging(error) || Date.now() + 2_000 >= deadline) throw new CheckError('transfer-value', 'transaction read failed')
       await delay(2_000)
       state.rpcReadRetries++
       continue
     }
-    if (tx) return tx
+    if (tx) {
+      if (tx.hash?.toLowerCase() !== hash.toLowerCase()) throw new CheckError('transfer-value', 'transaction hash does not match')
+      return tx
+    }
     if (Date.now() + 2_000 >= deadline) throw new CheckError('transfer-value', 'transaction missing')
     await delay(2_000)
     state.rpcReadRetries++
@@ -1842,8 +1893,9 @@ async function tokenBalanceAt (prelude, address, blockNumber, failedCheck) {
 }
 
 async function checkEthChain (prelude, hash, depositAddress) {
-  const raw = await readReceipt(prelude.provider, hash)
+  const raw = await readReceipt(hash)
   const status = quantity(raw.status, 'receipt-status')
+  send.finish(status)
   if (status !== 1n) throw new CheckError('receipt-status', `status is ${status}`)
   let from
   try {
@@ -1859,7 +1911,7 @@ async function checkEthChain (prelude, hash, depositAddress) {
     to = null
   }
   if (to !== depositAddress) throw new CheckError('receipt-to', 'to is not the deposit address')
-  const tx = await readTransaction(prelude.provider, hash)
+  const tx = await readTransaction(hash)
   const value = quantity(tx.value, 'transfer-value')
   if (value !== ETH_AMOUNT) throw new CheckError('transfer-value', 'value is not 100000000000000')
   // EIP-7708 writes one Transfer log from the system address for a native ETH
@@ -1929,32 +1981,9 @@ function plain (value, failedCheck) {
   throw new CheckError(failedCheck, 'backend field is not a plain value')
 }
 
-function amountIsOne (value) {
-  if (typeof value === 'number') return Object.is(value, 1)
-  if (typeof value === 'string') return /^1(?:\.0+)?$/.test(value.trim())
-  return false
-}
-
-function amountIsEthSale (value) {
-  if (typeof value === 'number') return Object.is(value, 0.0001)
-  if (typeof value === 'string') return /^0\.0001(?:0*)$/.test(value.trim())
-  return false
-}
-
-function finiteAmount (value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
-  if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value)) {
-    const amount = Number(value)
-    return Number.isFinite(amount) ? amount : undefined
-  }
-  return undefined
-}
-
-// sell() passes fiatCurrency EUR, and the starter sale does too. A sale amount is rounded to 2 decimal places; the exact amount is not checked.
 function assertBookedPayout (row) {
-  const amount = finiteAmount(row.outputAmount)
-  if (amount === undefined) throw new CheckError('backend-payout', 'outputAmount is not a finite number')
-  if (!(amount > 0)) throw new CheckError('backend-payout', 'outputAmount is not greater than 0')
+  const amount = amountInUnits(row.outputAmount, 2)
+  if (amount === null || amount <= 0n) throw new CheckError('backend-payout', 'outputAmount is not a positive EUR amount with at most two decimal places')
   if (row.outputAsset !== 'EUR') throw new CheckError('backend-payout', 'outputAsset is not EUR')
 }
 
@@ -1965,12 +1994,9 @@ function assertSaleShape (row) {
   if (row.inputAsset !== asset.symbol) throw new CheckError('backend-shape', `asset is not ${asset.symbol}`)
   const chainName = productionTarget() ? 'Polygon' : 'Sepolia'
   if (row.inputBlockchain !== chainName) throw new CheckError('backend-shape', `blockchain is not ${chainName}`)
-  if (asset.symbol === 'USDT') {
-    if (productionTarget()) {
-      if (!amountIsSale(row.inputAmount)) throw new CheckError('backend-shape', 'amount is not the sale amount')
-    } else if (!amountIsOne(row.inputAmount)) throw new CheckError('backend-shape', 'amount is not 1')
-  } else if (!amountIsEthSale(row.inputAmount)) {
-    throw new CheckError('backend-shape', 'amount is not 0.0001')
+  const expected = productionTarget() ? roundedSaleBase(state.options.amountBase) : asset.baseUnits
+  if (amountInUnits(row.inputAmount, asset.decimals) !== expected) {
+    throw new CheckError('backend-shape', 'inputAmount is not the sale amount')
   }
   plain(row.id, 'backend-shape')
   plain(row.uid, 'backend-shape')
@@ -1987,6 +2013,7 @@ function backendView (row) {
     inputTxId: row.inputTxId,
     state: plain(row.state, 'backend-shape'),
     reason: row.reason == null ? null : plain(row.reason, 'backend-shape'),
+    inputAmount: row.inputAmount,
     outputAmount: row.outputAmount == null ? null : plain(row.outputAmount, 'backend-shape'),
     outputAsset: row.outputAsset == null ? null : plain(row.outputAsset, 'backend-shape'),
     detection: 'self'
@@ -2028,69 +2055,71 @@ async function sessionFor (seed, rpc) {
 }
 
 async function bindDepositAddress (session, iban, clipboardAddress) {
-  const asset = selectedAsset()
   const blockchain = productionTarget() ? 'Polygon' : 'Sepolia'
-  const amount = productionTarget() ? state.options.amountBase : asset.baseUnits
-  const headers = { authorization: `Bearer ${session}`, accept: 'application/json' }
   try {
-    const [assetCatalog, fiatCatalog] = await Promise.all([`/v1/asset?blockchains=${blockchain}`, '/v1/fiat'].map(path =>
-      fetch(`${apiOrigin()}${path}`, { headers, redirect: 'error', signal: AbortSignal.timeout(30_000) })
-    ))
-    if (!assetCatalog.ok || !fiatCatalog.ok) throw new Error()
-    const assets = (await assetCatalog.json()).filter(row => row?.name === asset.symbol && row.blockchain === blockchain && row.sellable === true)
-    const currencies = (await fiatCatalog.json()).filter(row => row?.name === 'EUR')
-    if (assets.length !== 1 || currencies.length !== 1) throw new Error()
-    const assetId = assets[0].id
-    const currencyId = currencies[0].id
-    if ([assetId, currencyId].some(id => !Number.isSafeInteger(id) || id <= 0)) throw new Error()
-    const request = JSON.stringify({ asset: { id: assetId }, currency: { id: currencyId }, iban })
-    const response = await fetch(`${apiOrigin()}/v1/sell/paymentInfos`, {
-      method: 'PUT',
-      headers: { ...headers, 'content-type': 'application/json' },
-      body: `${request.slice(0, -1)},"amount":${formatUnits(amount, asset.decimals)}}`,
+    const response = await fetch(`${apiOrigin()}/v1/sell`, {
+      method: 'GET',
+      headers: { authorization: `Bearer ${session}`, accept: 'application/json' },
       redirect: 'error',
       signal: AbortSignal.timeout(30_000)
     })
     if (!response.ok) throw new Error()
-    const info = await response.json()
-    if (info?.isValid !== true || info.currency?.id !== currencyId || info.currency?.name !== 'EUR' ||
-      info.asset?.id !== assetId || info.asset?.blockchain !== blockchain ||
-      typeof info.beneficiary?.iban !== 'string' || compact(info.beneficiary.iban).toUpperCase() !== iban ||
-      (typeof info.amount !== 'string' && typeof info.amount !== 'number') ||
-      parseUnits(String(info.amount), asset.decimals) !== amount) throw new Error()
-    const address = getAddress(info.depositAddress)
-    if (address !== clipboardAddress) throw new Error()
-    state.evidence.apiDepositAddress = address
+    const routes = parseNumbers(await response.text())
+    if (!Array.isArray(routes)) throw new Error()
+    const matches = routes.filter(route => route?.active === true && route.blockchain === blockchain &&
+      typeof route.iban === 'string' && compact(route.iban).toUpperCase() === compact(iban).toUpperCase() &&
+      getAddress(route.deposit?.address) === clipboardAddress)
+    if (matches.length !== 1) throw new Error()
+    const id = numberText(matches[0].id)
+    if (typeof id !== 'string' || !/^[1-9]\d*(?![\s\S])/.test(id)) throw new Error()
+    state.evidence.sellRouteId = id
+    state.evidence.apiDepositAddress = getAddress(matches[0].deposit.address)
   } catch {
     throw new CheckError('deposit-binding', 'nothing sent')
   }
 }
 
-async function readTransactions (session, preflight = false) {
+async function readTransactions (session, preflight = false, deadline = Date.now() + 30_000) {
   const fail = (check, message) => {
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new CheckError(check, message)
   }
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) fail('backend-deadline', 'transaction list deadline reached')
   state.backendReads++
   let response
   try {
     response = await fetch(`${apiOrigin()}/v1/transaction`, {
       headers: { authorization: `Bearer ${session}`, accept: 'application/json' },
       redirect: 'error',
-      signal: AbortSignal.timeout(30_000)
+      signal: AbortSignal.timeout(Math.min(remaining, 30_000))
     })
   } catch {
+    if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
     fail('backend-read', 'transaction list unreachable')
   }
+  if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
   if (!response.ok) fail('backend-read', `transaction list returned HTTP ${response.status}`)
   let body
   try {
-    body = await response.json()
+    body = parseNumbers(await response.text())
   } catch {
+    if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
     fail('backend-read', 'transaction list was not JSON')
   }
   if (!Array.isArray(body)) fail('backend-shape', 'transaction list was not an array')
-  return body
+  const rows = body.map(row => row && typeof row === 'object' && !Array.isArray(row)
+    ? {
+        ...row,
+        id: numberText(row.id),
+        uid: numberText(row.uid),
+        reason: numberText(row.reason),
+        inputAmount: numberText(row.inputAmount),
+        outputAmount: numberText(row.outputAmount)
+      }
+    : row)
+  if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
+  return rows
 }
 
 // One pass of the sale follow: the row whose inputTxId is the transaction hash, its shape, and its state.
@@ -2116,7 +2145,7 @@ async function followBackend (session, hash, followMinutes) {
   const deadline = Date.now() + followMinutes * 60_000
   let last = null
   while (true) {
-    const found = inspectSaleRows(await readTransactions(session), hash)
+    const found = inspectSaleRows(await readTransactions(session, false, deadline), hash)
     if (found.row) last = found.row
     if (found.booked) return found.row
     if (Date.now() + 20_000 > deadline) {
@@ -2479,7 +2508,7 @@ async function pendingNonce (provider, address) {
   const deadline = Date.now() + 60_000
   while (true) {
     try {
-      return BigInt(await provider.getTransactionCount(address, 'pending'))
+      return BigInt(await readBeforeDeadline(deadline, () => provider.getTransactionCount(address, 'pending')))
     } catch (error) {
       if (!isLagging(error) || Date.now() + 2_000 >= deadline) throw new CheckError('nonce', 'nonce read failed')
       await delay(2_000)
@@ -2650,7 +2679,7 @@ async function saleSession (seed, rpc) {
     const account = await wdk.getAccount('polygon', 0)
     const fiat = account.getFiatProtocol('dfx')
     state.fiat = fiat
-    // sell() returns a widget URL and does not create an order, and it does not call paymentInfos.
+    // sell() returns a widget URL without creating an order.
     // The amount is only amount-in on that URL. The rehearsed sale amount comes from the chain, later.
     ;({ sellUrl } = await fiat.sell({ cryptoAsset: 'USDT', fiatCurrency: 'EUR', cryptoAmount: USDT_AMOUNT }))
   } catch {
@@ -2706,7 +2735,7 @@ async function followPurchase (session, externalId, baseline, followMinutes) {
   try {
     while (true) {
       if (state.interrupted) throw new CheckError('interrupted', 'nothing paid')
-      const rows = await readTransactions(session)
+      const rows = await readTransactions(session, false, deadline)
       const fresh = rows.filter(row => row && row.type === 'Buy' && row.id != null && !baseline.has(String(row.id)))
       const foreign = fresh.filter(row => row.externalTransactionId !== externalId)
       if (foreign.length > 0) throw new CheckError('backend-match', `found ${foreign.length} new buy records with a different external id`)
@@ -2736,8 +2765,9 @@ function assertPurchaseShape (row, fiatCents) {
   if (cents == null || cents !== fiatCents) throw new CheckError('backend-shape', 'inputAmount is not the fiat amount')
   if (row.outputAsset !== 'USDT') throw new CheckError('backend-shape', 'outputAsset is not USDT')
   if (row.outputBlockchain !== 'Polygon') throw new CheckError('backend-shape', 'outputBlockchain is not Polygon')
-  if (typeof row.outputAmount !== 'number' || !Number.isFinite(row.outputAmount) || !(row.outputAmount > 0)) {
-    throw new CheckError('backend-shape', 'outputAmount is not a finite number greater than 0')
+  const output = amountInUnits(row.outputAmount, 6)
+  if (output === null || output <= 0n) {
+    throw new CheckError('backend-shape', 'outputAmount is not a positive USDT amount with at most six decimal places')
   }
 }
 
@@ -2762,7 +2792,7 @@ async function checkPurchaseChain (prelude, row) {
   const hash = String(row.outputTxId).toLowerCase()
   let raw
   try {
-    raw = await readReceipt(prelude.provider, hash)
+    raw = await readReceipt(hash)
   } catch (error) {
     if (error instanceof CheckError) throw new CheckError('chain', error.message)
     throw new CheckError('chain', 'receipt read failed')
@@ -2783,7 +2813,7 @@ async function checkPurchaseChain (prelude, row) {
   const transfer = logs[0]
   const payoutFrom = addressFromTopic(transfer.topics?.[1], 'chain')
   const value = quantity(transfer.data, 'chain')
-  const expected = scaled6(String(row.outputAmount))
+  const expected = amountInUnits(row.outputAmount, 6)
   if (expected == null || roundedSaleBase(value) !== expected) {
     throw new CheckError('chain', 'USDT Transfer value does not match outputAmount')
   }
@@ -2935,10 +2965,15 @@ async function buyAndCheck (prelude) {
   state.evidence.externalTransactionId = externalId
   const secret = { IBAN_PATTERN: `.*${[...iban].join(' ?')}.*` }
   state.flow1Started = true
-  const flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {
-    BUY_CENTS: String(options.fiatCents),
-    BUY_EXT: externalId
-  }, secret)
+  let flow
+  try {
+    flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {
+      BUY_CENTS: String(options.fiatCents),
+      BUY_EXT: externalId
+    }, secret)
+  } finally {
+    await clearClipboard()
+  }
   const flowCode = flow.code
   flow.stdout = ''
   if (flowCode !== 0) throw new CheckError('flow-buy', 'nothing paid', state.failedStep)
@@ -3015,7 +3050,7 @@ async function readSaleTransfer (prelude, userOpHash) {
   if (typeof txHashRaw !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(txHashRaw)) {
     throw new CheckError('userop-receipt', 'user operation receipt has no transaction hash')
   }
-  const raw = await readReceipt(prelude.provider, txHashRaw.toLowerCase())
+  const raw = await readReceipt(txHashRaw.toLowerCase())
   const event = new Interface([USER_OP_EVENT_ABI]).getEvent('UserOperationEvent')
   if (!event) throw new CheckError('userop-event', 'UserOperationEvent is not in the interface')
   const operation = userOperationLogs(raw, userOpHash, event.topicHash.toLowerCase())
@@ -3116,6 +3151,9 @@ async function sendAndCheck (prelude) {
   } catch {
     throw new CheckError('clipboard', 'nothing sent')
   }
+  if (depositAddress === ZeroAddress || depositAddress === prelude.account) {
+    throw new CheckError('deposit-binding', 'nothing sent: deposit address is zero or the sending account')
+  }
   state.evidence.depositAddress = depositAddress
   await bindDepositAddress(session, iban, depositAddress)
   assertNoForeignMaestro(true)
@@ -3124,21 +3162,23 @@ async function sendAndCheck (prelude) {
     await rejectTransfer(prelude, depositAddress, depositRaw)
     return
   }
-  const flow2 = await runFlow(join(flowDir, 'sell-2-send.yaml'), sendFlowEnv(depositRaw))
+  const flowEnv = sendFlowEnv(depositRaw)
+  send.begin()
+  const flow2 = await runFlow(join(flowDir, 'sell-2-send.yaml'), flowEnv)
   const confirmations = confirmationCount(flow2.stdout)
   flow2.stdout = ''
   state.evidence.walletConfirmations = confirmations
   if (confirmations !== 1) {
-    if (confirmations === 0 && flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed before send-confirm', state.failedStep)
+    if (confirmations === 0 && flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed without reporting a completed send-confirm', state.failedStep)
     throw new CheckError('wallet-confirmations', `completed send-confirm taps: ${confirmations}`, state.failedStep)
   }
   const hash = await readSuccessHash()
   if (productionTarget()) state.evidence.userOperationHash = hash
   else state.evidence.hash = hash
-  if (flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed after send-confirm', state.failedStep)
   if (productionTarget()) await checkSponsoredChain(prelude, hash, depositAddress)
   else if (selectedAsset().symbol === 'ETH') await checkEthChain(prelude, hash, depositAddress)
   else await checkChain(prelude, hash, depositAddress)
+  if (flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed after send-confirm', state.failedStep)
   const chainHash = productionTarget() ? state.evidence.hash : hash
   const sale = await assertModuleStatus(await followBackend(session, chainHash, options.follow), session, chainHash)
   await captureEvidence(session, chainHash, sale)
@@ -3343,6 +3383,17 @@ function assertPass (body) {
 }
 
 async function writeRecord (body) {
+  if (body.result === 'pass' || body.result === 'rehearsal-pass') {
+    try {
+      assertVisibleIndex()
+      if (git(['status', '--porcelain']) !== '' || git(['rev-parse', 'HEAD']) !== body.moduleHead) {
+        throw new Error('the module tree changed before writing evidence')
+      }
+    } catch (error) {
+      state.evidence.dirty = true
+      throw new CheckError('dirty-tree', error.message)
+    }
+  }
   const path = state.options.record
   const line = redact(JSON.stringify(body)) + '\n'
   if (state.secrets.some(secret => secret.length >= 16 && line.includes(secret))) {
@@ -3381,6 +3432,12 @@ function cleanupWarning (error) {
   console.error(`wallet-ui cleanup warning: ${redact(error?.message ?? error).replace(/[\r\n]+/g, ' ')}`)
 }
 
+function releaseAccountLock () {
+  const lock = state.accountLock
+  state.accountLock = null
+  send.release(lock)
+}
+
 function releaseResources () {
   if (state.releasePromise) return state.releasePromise
   state.releasePromise = (async () => {
@@ -3411,7 +3468,7 @@ function releaseResources () {
       }
     } catch (error) { cleanupWarning(error) }
     try {
-      state.accountLock?.()
+      releaseAccountLock()
     } catch (error) { cleanupWarning(error) }
     try {
       if (state.lockHeld) {
@@ -3448,6 +3505,7 @@ function installSignalHandlers () {
     const exitCode = signal === 'SIGINT' ? 130 : 143
     if (state.interrupted) {
       console.error('wallet-ui: interrupted during cleanup; erase the simulator before the next run')
+      try { releaseAccountLock() } catch (error) { cleanupWarning(error) }
       try {
         if (state.lockHeld) {
           rmdirSync(state.lockDir)
@@ -3506,7 +3564,7 @@ async function main () {
   }
   if (options.send) {
     installSignalHandlers()
-    takeLock(join(tmpdir(), 'wdk-wallet-ui-run.lock'))
+    takeLock(simulatorLockPath())
   }
   const prelude = await preflight(options)
   if (state.interrupted) await state.signalPromise
@@ -3592,6 +3650,7 @@ async function main () {
     await state.recordPromise
     console.log(body.mode === 'rejected' ? 'wallet-ui pass: rejected' : `wallet-ui pass: ${body.hash}`)
   } catch (error) {
+    send.noteError(error)
     if (!state.recordWritten) discardCopiedShots()
     if (state.interrupted) {
       await state.signalPromise
@@ -3619,8 +3678,10 @@ async function main () {
     if (state.evidence.dirty === false) {
       try {
         if (git(['status', '--porcelain']) !== '') state.evidence.dirty = true
-      } catch {
-        delete state.evidence.dirty
+        assertVisibleIndex()
+      } catch (error) {
+        if (error instanceof NotRunError) state.evidence.dirty = true
+        else delete state.evidence.dirty
       }
     }
     await writeFail(error)
@@ -3634,7 +3695,6 @@ try {
   const message = redact(error?.message ?? error)
   const name = error instanceof CheckError ? `${error.failedCheck}: ` : ''
   if (error instanceof UsageError || error instanceof NotRunError || error instanceof AccountLockError) console.error(`wallet-ui: ${message}`)
-  else if (error instanceof CheckError && error.failedCheck === 'clipboard' && state.evidence.clipboardCleared === false) console.error(`wallet-ui failed: ${message}`)
   else console.error(`wallet-ui failed: ${name}${message}${error?.failedStep ? `; step: ${error.failedStep}` : ''}`)
   if (error instanceof UsageError) process.exitCode = 2
   else if (error instanceof NotRunError || error instanceof AccountLockError) process.exitCode = 3

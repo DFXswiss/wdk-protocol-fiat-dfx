@@ -90,7 +90,10 @@ async function step (chain, name, fn) {
 }
 
 async function userCheck (token, address) {
-  const res = await fetch(`${API}/v2/user`, { headers: { Authorization: `Bearer ${token}` } })
+  const res = await fetch(`${API}/v2/user`, {
+    headers: { Authorization: `Bearer ${token}` },
+    signal: AbortSignal.timeout(20_000)
+  })
   const body = await res.text()
   return { status: res.status, addressInProfile: body.toLowerCase().includes(address.toLowerCase()) }
 }
@@ -208,13 +211,14 @@ const seed = WDK.getRandomSeedPhrase()
 mkdirSync(OUT, { recursive: true })
 const startedAt = new Date().toISOString()
 const head = git(['rev-parse', 'HEAD'])
-const dirty = git(['status', '--porcelain']) !== ''
+const hidden = git(['ls-files', '-v', '-z']).split('\0').some(entry => /^[Sa-z] /.test(entry))
+const dirty = hidden || git(['status', '--porcelain']) !== ''
 const apiVersionStart = await apiVersion()
 log(`start env=${ENV} head=${head} dirty=${dirty} apiVersion=${apiVersionStart} at ${startedAt}`)
 
 let rawCatalog = []
 const catalogOk = await step('run', 'fetch raw catalog', async () => {
-  const response = await fetch(`${API}/v1/asset`)
+  const response = await fetch(`${API}/v1/asset`, { signal: AbortSignal.timeout(20_000) })
   const text = await response.text()
   if (!response.ok) throw new Error(`HTTP ${response.status} from /v1/asset`)
   const body = JSON.parse(text)

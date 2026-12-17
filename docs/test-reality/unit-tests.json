@@ -62,7 +62,7 @@
         {
           "file": "tests/dfx-protocol.test.js",
           "anchor": [
-            "const { protocol } = setup({ network: 'ethereum' }, { 'POST /v1/auth': { ...flags, text: bodyTextMock } })"
+            "const { protocol } = setup({ network: 'ethereum' }, { 'POST /v1/auth': { ...flags, get body () { return bodyStreamMock() } } })"
           ],
           "span": 1,
           "style": {

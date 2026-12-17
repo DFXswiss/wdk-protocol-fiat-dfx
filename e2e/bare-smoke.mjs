@@ -4,9 +4,9 @@
 import DfxProtocol from '../bare.js'
 import expected from './fixtures/bare-smoke-expected.json' with { type: 'json' }
 
-// The deterministic public owner 0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF,
-// Safe and signatures were derived with ethers Wallet using private key 2 and
-// abstractionkit SafeAccountV0_3_0 with WDK Safe 0.3.0 params.
+// The public owner and owner signature were derived with ethers Wallet using private key 2.
+// The Safe uses abstractionkit SafeAccountV0_3_0 with WDK Safe 0.3.0 parameters.
+// SAFE_SIGNATURE is a fixed placeholder with the shape of an EOA signature.
 const SAFE = '0xe5385ac47CD1964317428CD363cf59D976D12672'
 const CHALLENGE = '[dev]_By_signing_this_message,_you_confirm_that_you_are_the_sole_owner_of_the_provided_Blockchain_address._Your_ID:_0xe5385ac47CD1964317428CD363cf59D976D12672'
 const OWNER_SIGNATURE = '0xd68efac83e5d5ce82f4017fb82bd1b5a63c35e7e5cdca327a7658a5bfabb87713dd0d9562de8fed5d4d885945066e6af9c3ac3008094ac21336d030c155d36261b'

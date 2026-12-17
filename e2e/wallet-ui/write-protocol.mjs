@@ -13,12 +13,15 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Interface, getAddress } from 'ethers'
+import { Interface, getAddress, parseUnits } from 'ethers'
+import { numberText, parseNumbers } from '../../src/json.js'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const VERSION_URL = 'https://api.dfx.swiss/version'
 const RPC_URL = 'https://polygon-bor-rpc.publicnode.com'
+const ARCHIVE_RPC_URL = 'https://polygon.gateway.tenderly.co'
 const USDT = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F'
+const USDT_BALANCE = new Interface(['function balanceOf(address) view returns (uint256)'])
 const ENTRY_POINT = '0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108'
 const USER_OP_EVENT_ABI = 'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)'
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
@@ -176,6 +179,12 @@ function readRecord (path, label) {
   let parsed
   try {
     parsed = JSON.parse(body)
+    const exact = parseNumbers(body)
+    if (parsed?.backend && typeof parsed.backend === 'object' && !Array.isArray(parsed.backend)) {
+      parsed.backend.inputAmount = numberText(exact.backend.inputAmount)
+      parsed.backend.outputAmount = numberText(exact.backend.outputAmount)
+    }
+    if (typeof parsed?.fiatCents === 'number') parsed.fiatCents = numberText(exact.fiatCents)
   } catch {
     fail('records', `${label} record is not JSON`)
   }
@@ -198,7 +207,7 @@ function assertPass (record, mode) {
   if (record.maestroStepRetries !== 0) fail('maestro-retries', `${mode} maestroStepRetries is not 0`)
 }
 
-function recordedCommand (args, mode) {
+function recordedCommand (args, mode, amount) {
   if (!Array.isArray(args)) fail('command', 'record has no argument list')
   const switches = new Set(['--buy', '--send', '--confirm'])
   const privateValues = new Map([
@@ -220,6 +229,10 @@ function recordedCommand (args, mode) {
     }
     const value = args[++i]
     if (typeof value !== 'string' || /[\r\n]/.test(value)) fail('command', 'recorded argument is malformed')
+    if ((flag === '--fiat-cents' && (!/^\d+$/.test(value) || BigInt(value) !== amount)) ||
+        (flag === '--amount' && amountInUnits(value, 6) !== amount)) {
+      fail('command', `${flag} differs from the verified amount`)
+    }
     if (privateValues.has(flag)) clean.push(flag, privateValues.get(flag))
     else if (publicValues.get(flag)?.test(value)) clean.push(flag, value)
     else fail('command', 'recorded argument is not recognized')
@@ -267,31 +280,11 @@ function isZeroAddress (address) {
 }
 
 // Same acceptance rule as assertBookedPayout in run-sale.mjs.
-function finiteAmount (value) {
-  if (typeof value === 'number') return Number.isFinite(value) ? value : undefined
-  if (typeof value === 'string' && /^\d+(?:\.\d+)?$/.test(value)) {
-    const amount = Number(value)
-    return Number.isFinite(amount) ? amount : undefined
-  }
-  return undefined
-}
-
-// Same cent conversion as amountCents in run-sale.mjs.
-function amountCents (value) {
-  const text = typeof value === 'number' && Number.isFinite(value) ? String(value) : typeof value === 'string' ? value.trim() : ''
-  if (!/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(text)) return null
-  const [whole, frac = ''] = text.split('.')
-  if (frac.length > 2 && !/^0+$/.test(frac.slice(2))) return null
-  const cents = Number(whole) * 100 + Number((frac + '00').slice(0, 2))
-  if (!Number.isSafeInteger(cents)) return null
-  return cents
-}
-
-// Same 6-decimal scaling as scaled6 in run-sale.mjs.
-function scaled6 (text) {
-  const [whole, frac = ''] = text.split('.')
-  if (frac.length > 6 && !/^0+$/.test(frac.slice(6))) return null
-  return BigInt(`${whole}${frac.slice(0, 6).padEnd(6, '0')}`)
+// Same decimal conversion as run-sale.mjs.
+function amountInUnits (text, decimals) {
+  const match = typeof text === 'string' && /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(text)
+  if (!match || (match[2]?.length ?? 0) > decimals) return null
+  return parseUnits(text, decimals)
 }
 
 // Backend Util.roundReadable → roundByPrecision(amount, 5), ROUND_HALF_UP.
@@ -384,11 +377,12 @@ function assertPurchase (record) {
   const payoutFrom = requireAddress(record.payoutFrom, 'purchase', 'payoutFrom is not an address')
   if (isZeroAddress(payoutFrom)) fail('purchase', 'payoutFrom is zero')
   const value = baseUnits(record.value, 'purchase', 'purchase value is not base units')
-  if (!Number.isSafeInteger(record.fiatCents) || record.fiatCents <= 0) fail('purchase', 'fiatCents is not a positive integer')
+  const fiatCents = BigInt(baseUnits(record.fiatCents, 'purchase', 'fiatCents is not an integer'))
+  if (fiatCents <= 0n || fiatCents > BigInt(Number.MAX_SAFE_INTEGER)) fail('purchase', 'fiatCents is not a positive safe integer')
   // The quote is the estimate from before payment. It is not the settled transfer.
   const quote = record.quote
   if (!quote || typeof quote !== 'object' || Array.isArray(quote)) fail('purchase', 'quote is missing')
-  if (quote.fiatAmount !== String(record.fiatCents)) fail('purchase', 'quote fiatAmount is not the fiat amount')
+  if (quote.fiatAmount !== fiatCents.toString()) fail('purchase', 'quote fiatAmount is not the fiat amount')
   if (typeof quote.rate !== 'string' || quote.rate === '') fail('purchase', 'quote rate is not a non-empty string')
   const estimatedUsdtBase = baseUnits(quote.estimatedUsdtBase, 'purchase', 'quote estimated USDT is not base units')
   if (BigInt(estimatedUsdtBase) <= 0n) fail('purchase', 'quote estimated USDT is not greater than 0')
@@ -402,19 +396,9 @@ function assertPurchase (record) {
   assertBackendHash(backend.outputTxId, hash, 'outputTxId')
   if (backend.state !== 'Completed') fail('purchase', 'backend state is not Completed')
   if (backend.outputAsset !== 'USDT') fail('purchase', 'outputAsset is not USDT')
-  if (typeof backend.outputAmount !== 'number' || !Number.isFinite(backend.outputAmount) || !(backend.outputAmount > 0)) {
-    fail('purchase', 'outputAmount is not a finite number greater than 0')
-  }
-  const cents = amountCents(backend.inputAmount)
-  if (cents === null || cents !== record.fiatCents) fail('purchase', 'inputAmount is not the fiat amount')
-  let scaledOutput = null
-  try {
-    scaledOutput = scaled6(String(backend.outputAmount))
-  } catch (error) {
-    if (error instanceof CheckError) throw error
-    scaledOutput = null
-  }
-  if (scaledOutput === null || roundedSaleBase(BigInt(value)) !== scaledOutput) {
+  if (amountInUnits(backend.inputAmount, 2) !== fiatCents) fail('purchase', 'inputAmount is not the fiat amount')
+  const scaledOutput = amountInUnits(backend.outputAmount, 6)
+  if (scaledOutput === null || scaledOutput <= 0n || roundedSaleBase(BigInt(value)) !== scaledOutput) {
     fail('purchase', 'purchase value does not match outputAmount')
   }
   const externalId = typeof record.externalTransactionId === 'string' ? record.externalTransactionId : ''
@@ -451,7 +435,7 @@ function assertPurchase (record) {
     id: plainId(backend.id, 'purchase'),
     uid: uidText(backend.uid, 'purchase'),
     outputTxId: backend.outputTxId,
-    command: recordedCommand(record.command, 'purchase'),
+    command: recordedCommand(record.command, 'purchase', fiatCents),
     stepRetries: record.maestroStepRetries,
     readRetries: record.rpcReadRetries,
     screenshots: record.screenshots
@@ -474,7 +458,9 @@ function assertSale (record) {
   const paymaster = requireAddress(record.paymaster, 'sale', 'paymaster is not an address')
   if (isZeroAddress(paymaster)) fail('sale', 'paymaster is zero')
   const depositAddress = requireAddress(record.depositAddress, 'sale', 'depositAddress is not an address')
-  if (isZeroAddress(depositAddress)) fail('sale', 'depositAddress is zero')
+  if (isZeroAddress(depositAddress) || depositAddress === account) fail('sale', 'depositAddress is zero or the sending account')
+  if (!sameAddress(record.apiDepositAddress, depositAddress)) fail('sale', 'API deposit address does not match the deposit address')
+  if (typeof record.sellRouteId !== 'string' || !/^[1-9]\d*(?![\s\S])/.test(record.sellRouteId)) fail('sale', 'sell route id is missing or invalid')
   if (record.feePaidBy !== 'paymaster') fail('sale', 'feePaidBy is not paymaster')
   if (record.walletConfirmations !== 1) fail('sale', 'walletConfirmations is not 1')
   const backend = record.backend
@@ -484,9 +470,8 @@ function assertSale (record) {
   if (backend.state !== 'PayoutInProgress' && backend.state !== 'Completed') {
     fail('sale', 'backend state is not PayoutInProgress or Completed')
   }
-  const outputAmount = finiteAmount(backend.outputAmount)
-  if (outputAmount === undefined) fail('sale', 'outputAmount is not a finite number')
-  if (!(outputAmount > 0)) fail('sale', 'outputAmount is not greater than 0')
+  const outputAmount = amountInUnits(backend.outputAmount, 2)
+  if (outputAmount === null || outputAmount <= 0n) fail('sale', 'outputAmount is not a positive EUR amount with at most two decimal places')
   if (backend.outputAsset !== 'EUR') fail('sale', 'outputAsset is not EUR')
   const moduleStatus = record.moduleStatus
   const expectedStatus = backend.state === 'Completed' ? 'completed' : 'in_progress'
@@ -498,6 +483,9 @@ function assertSale (record) {
   if (pol.before !== pol.after) fail('sale', 'POL balance changed')
   const sold = BigInt(usdt.before) - BigInt(usdt.after)
   if (sold <= 0n) fail('sale', 'sale USDT balance did not fall')
+  if (amountInUnits(backend.inputAmount, 6) !== roundedSaleBase(sold)) fail('sale', 'inputAmount does not match the sold balance')
+  const depositUsdt = balanceRow(record, 'USDT', depositAddress, 'sale')
+  if (BigInt(depositUsdt.after) - BigInt(depositUsdt.before) !== sold) fail('sale', 'deposit USDT balance did not rise by the sale amount')
   return {
     moduleHead,
     account,
@@ -511,13 +499,14 @@ function assertSale (record) {
     userOperationHash,
     paymaster,
     depositAddress,
+    depositUsdt,
     date: requireTime(record.date, 'sale'),
     usdt,
     state: backend.state,
     id: plainId(backend.id, 'sale'),
     uid: uidText(backend.uid, 'sale'),
     inputTxId: backend.inputTxId,
-    command: recordedCommand(record.command, 'sale'),
+    command: recordedCommand(record.command, 'sale', sold),
     stepRetries: record.maestroStepRetries,
     readRetries: record.rpcReadRetries,
     screenshots: record.screenshots
@@ -763,6 +752,7 @@ function assertTree (expectedHead) {
   const head = git(['rev-parse', 'HEAD'])
   if (head !== expectedHead) fail('module-head', 'module head is not HEAD')
   if (git(['status', '--porcelain']) !== '') fail('clean-tree', 'the module tree is not clean')
+  if (git(['ls-files', '-v', '-z']).split('\0').some(entry => /^[Sa-z] /.test(entry))) fail('clean-tree', 'the Git index hides tracked files')
 }
 
 function readPinnedStarterCommit () {
@@ -926,6 +916,33 @@ async function readReceipt (hash) {
   return receipt
 }
 
+async function depositBalanceAt (address, block) {
+  const data = USDT_BALANCE.encodeFunctionData('balanceOf', [address])
+  let body
+  try {
+    const response = await fetch(ARCHIVE_RPC_URL, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'eth_call',
+        params: [{ to: USDT, data }, `0x${block.toString(16)}`]
+      }),
+      redirect: 'error',
+      signal: AbortSignal.timeout(20_000)
+    })
+    if (!response.ok) throw new Error('RPC failed')
+    body = await response.json()
+  } catch {
+    fail('chain', 'deposit USDT balance read failed')
+  }
+  if (body?.error || typeof body?.result !== 'string' || !TX_HASH.test(body.result)) {
+    fail('chain', 'deposit USDT balance was not a uint256')
+  }
+  return BigInt(body.result)
+}
+
 function assertReceiptStatus (receipt, info) {
   const status = hexQuantity(receipt.status)
   if (status !== 1n) fail('chain', `receipt status for ${info.hash} is not 1`)
@@ -1081,6 +1098,13 @@ async function assertChain (purchase, sale) {
     fail('order', 'purchase does not precede the sale on chain')
   }
   assertSaleTransfer(saleReceipt, sale)
+  const [depositBefore, depositAfter] = await Promise.all([
+    depositBalanceAt(sale.depositAddress, sale.block - 1),
+    depositBalanceAt(sale.depositAddress, sale.block)
+  ])
+  if (depositBefore !== BigInt(sale.depositUsdt.before) || depositAfter !== BigInt(sale.depositUsdt.after)) {
+    fail('chain', 'deposit USDT balances differ from the sale record')
+  }
   return { purchaseFrom, saleFrom }
 }
 
@@ -1286,8 +1310,8 @@ async function main () {
   assertOrder(purchase, sale)
   const shots = assertShots(options, purchase, sale)
   const from = await assertChain(purchase, sale)
-  assertTree(sale.moduleHead)
   await assertBackend(sale.backendCommitEnd)
+  assertTree(sale.moduleHead)
   const written = writeOutputs(options, purchase, sale, bundle, shots, from)
   console.log(`run protocol written: ${written}`)
 }

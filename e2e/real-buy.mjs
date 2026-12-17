@@ -18,7 +18,7 @@ import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import { Contract, JsonRpcProvider, getAddress, id, parseUnits, zeroPadValue } from 'ethers'
 import { chromium } from 'playwright'
 import { numberText, parseNumbers } from '../src/json.js'
-import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
+import { acquireAccountLock, AccountLockError, extraLockPath } from './account-lock.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -240,9 +240,10 @@ function installSignalHandlers () {
   process.once('SIGTERM', () => onSignal('SIGTERM'))
 }
 
-function takeLock (dir) {
+function takeLock (path) {
+  const dir = extraLockPath(path)
   try {
-    mkdirSync(dir)
+    mkdirSync(dir, { mode: 0o700 })
   } catch (error) {
     if (error.code === 'EEXIST') throw new Error('wallet locked')
     throw new Error(`cannot create lock (${error.code || 'failed'})`)
@@ -317,6 +318,11 @@ function git (args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
 }
 
+function workingTreeIsClean () {
+  const entries = git(['ls-files', '-v', '-z']).split('\0')
+  return !entries.some(entry => /^[Sa-z] /.test(entry)) && git(['status', '--porcelain']) === ''
+}
+
 async function version (preflight = false) {
   let response
   try {
@@ -357,12 +363,30 @@ async function version (preflight = false) {
   return body.commit
 }
 
+async function readBeforeDeadline (deadline, read, message) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new Error(message)
+  const signal = AbortSignal.timeout(remaining)
+  let onAbort
+  const timeout = new Promise((resolve, reject) => {
+    onAbort = () => reject(new Error(message))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    const result = await Promise.race([read(), timeout])
+    if (Date.now() >= deadline) throw new Error(message)
+    return result
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
 // Public RPC nodes can lag behind a receipt block.
 async function readAtBlock (blockNumber, read) {
   if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw new Error('A fixed block number is required')
   const deadline = Date.now() + 60_000
   while (true) {
-    try { return await read() } catch (error) {
+    try { return await readBeforeDeadline(deadline, read, 'Fixed-block read deadline reached') } catch (error) {
       const pending = [error]
       const seen = new Set()
       let missing = false
@@ -381,11 +405,14 @@ async function readAtBlock (blockNumber, read) {
   }
 }
 
-async function backendDetail (session, externalId) {
+async function backendDetail (session, externalId, deadline) {
   const query = new URLSearchParams({ 'external-id': externalId })
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new Error('Purchase timed out')
   const response = await fetch(`${API}/v1/transaction/detail/single?${query}`, {
-    headers: { authorization: `Bearer ${session}` }, redirect: 'error', signal: AbortSignal.timeout(20_000)
+    headers: { authorization: `Bearer ${session}` }, redirect: 'error', signal: AbortSignal.timeout(Math.min(remaining, 20_000))
   })
+  if (Date.now() >= deadline) throw new Error('Purchase timed out')
   if (response.status === 401 || response.status === 403) return { expired: true }
   if (response.status === 404) return { missing: true }
   if (!response.ok) throw new Error(`Backend detail HTTP ${response.status}`)
@@ -393,7 +420,10 @@ async function backendDetail (session, externalId) {
   const data = JSON.parse(text)
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid backend detail')
   const exact = parseNumbers(text)
-  return { data, inputAmount: numberText(exact.inputAmount), outputAmount: numberText(exact.outputAmount) }
+  data.inputAmount = numberText(exact.inputAmount)
+  data.outputAmount = numberText(exact.outputAmount)
+  if (Date.now() >= deadline) throw new Error('Purchase timed out')
+  return { data, inputAmount: data.inputAmount, outputAmount: data.outputAmount }
 }
 
 function assertDetail (detail) {
@@ -407,12 +437,10 @@ function assertDetail (detail) {
 // src/subdomains/core/history/mappers/transaction-dto.mapper.ts:66-67 writes that number.
 // rawUnits is the USDC transfer in 6 decimal places. The comparison uses integers only.
 function amountInUnits (value, decimals) {
-  if (typeof value !== 'string' && typeof value !== 'number') return null
-  const text = String(value)
-  const match = /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(text)
+  const match = typeof value === 'string' && /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(value)
   if (!match) return null
   if ((match[2]?.length ?? 0) > decimals) return null
-  return parseUnits(text, decimals)
+  return parseUnits(value, decimals)
 }
 
 function roundHalfUpSignificantDigits (rawUnits, decimals, digits) {
@@ -489,7 +517,7 @@ async function main () {
     throw new NotRunError('not run: headless Chromium is unavailable')
   }
   const head = git(['rev-parse', 'HEAD'])
-  if (git(['status', '--porcelain']) !== '') throw new Error('the working tree is not clean, so the run would not belong to a commit')
+  if (!workingTreeIsClean()) throw new Error('the working tree is not clean or the Git index hides tracked files')
   assertModuleCopy()
   const runId = `${Date.now()}-${randomBytes(3).toString('hex')}`
   const token = new Contract(USDC, ['function balanceOf(address) view returns (uint256)'], state.provider)
@@ -526,15 +554,19 @@ async function main () {
   let expired = false
   while (Date.now() < deadline) {
     let detail
-    try { detail = await fiat.getTransactionDetail(externalId, { idType: 'externalTransactionId' }) } catch (error) {
+    try {
+      detail = await readBeforeDeadline(Math.min(deadline, Date.now() + 30_000),
+        () => fiat.getTransactionDetail(externalId, { idType: 'externalTransactionId' }), 'Purchase status read timed out')
+    } catch (error) {
       if (error?.constructor?.name !== 'NoSuchElementError') throw error
     }
+    if (Date.now() >= deadline) throw new Error('Purchase timed out')
     const status = detail?.status ?? 'not found'
     if (!['not found', 'in_progress', 'completed', 'failed'].includes(status)) throw new Error('Unknown module status')
     if (status !== lastModule) { emit({ step: 'module-status', status }); lastModule = status }
     if (status === 'failed') throw new Error('Module reports failed')
     if (!expired) {
-      const response = await backendDetail(session, externalId)
+      const response = await backendDetail(session, externalId, deadline)
       expired = Boolean(response.expired)
       if (response.data) {
         if (!backendAtDetection) backendAtDetection = structuredClone(response.data)
@@ -544,6 +576,7 @@ async function main () {
       const next = expired ? 'session expired' : response.missing ? 'not found' : String(response.data?.state ?? 'unknown')
       if (next !== lastBackend) { emit({ step: 'backend-status', status: next }); lastBackend = next }
     }
+    if (Date.now() >= deadline) throw new Error('Purchase timed out')
     if (status === 'completed') { assertDetail(detail); break }
     await delay(Math.min(60_000, Math.max(0, deadline - Date.now())))
   }
@@ -552,6 +585,7 @@ async function main () {
   if (!backend || backend.type !== 'Buy' || backend.state !== 'Completed' || backend.inputAsset !== 'EUR' || amountInUnits(backendAmounts.input, 2) !== fiatAmount || backend.outputAsset !== options.asset || backend.outputBlockchain !== 'Base' || backend.externalTransactionId !== externalId || typeof backend.uid !== 'string' || !backend.uid || typeof backend.outputTxId !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(backend.outputTxId)) throw new Error('Backend purchase evidence does not match')
   const receipt = await state.provider.getTransactionReceipt(backend.outputTxId)
   if (!receipt || receipt.status !== 1 || receipt.hash.toLowerCase() !== backend.outputTxId.toLowerCase() || receipt.blockNumber <= block) throw new Error('Payout receipt missing, failed or predates baseline')
+  if (receipt.logs.some(log => log.removed === true)) throw new Error('Payout receipt contains a removed log')
   const toTopic = zeroPadValue(address, 32).toLowerCase()
   const logs = receipt.logs.filter(log => log.address.toLowerCase() === USDC.toLowerCase() && log.topics.length === 3 && log.topics[0].toLowerCase() === TRANSFER.toLowerCase() && log.topics[2].toLowerCase() === toTopic)
   if (logs.length !== 1 || !/^0x[0-9a-fA-F]{64}$/.test(logs[0].data)) throw new Error('Expected exactly one token Transfer to the account')
@@ -571,7 +605,7 @@ async function main () {
   const moduleHead = git(['rev-parse', 'HEAD'])
   if (moduleHead !== head) throw new Error('HEAD changed during the run')
   if (state.retries > 0) throw new Error(`Run is not evidence: ${state.retries} read retries`)
-  const workingTreeClean = git(['status', '--porcelain']) === ''
+  const workingTreeClean = workingTreeIsClean()
   if (!workingTreeClean) throw new Error('Run is not evidence: the working tree changed during the run')
   if (!state.widgetOrigin) throw new Error('Buy URL origin was not measured')
   if (!backendAtDetection) throw new Error('Backend record at detection was not measured')

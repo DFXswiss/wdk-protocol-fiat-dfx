@@ -82,11 +82,12 @@
           "file": "e2e/real-sell.mjs",
           "anchor": [
             "async function sendOnce (account, spec, depositAddress) {",
+            "state.send.begin()",
             "const sent = spec.asset === 'USDT'",
             "? await account.transfer({ token: USDT, recipient: depositAddress, amount: spec.amount })",
             ": await account.sendTransaction({ to: depositAddress, value: spec.amount })"
           ],
-          "span": 4,
+          "span": 5,
           "style": {
             "kind": "abs",
             "backtick": true

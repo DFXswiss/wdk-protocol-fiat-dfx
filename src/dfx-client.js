@@ -7,6 +7,29 @@ import { parseNumbers } from './json.js'
 import { unexpected } from './amounts.js'
 import { INPUT_ERRORS } from './constants.js'
 
+const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+
+class ResponseTooLargeError extends Error {}
+
+async function readBody (body) {
+  if (body === null) return ''
+  const reader = body.getReader()
+  const decoder = new TextDecoder()
+  let bytes = 0
+  let text = ''
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) return text + decoder.decode()
+      bytes += value.byteLength
+      if (bytes > MAX_RESPONSE_BYTES) throw new ResponseTooLargeError('DFX response exceeded 8 MiB')
+      text += decoder.decode(value, { stream: true })
+    }
+  } finally {
+    reader.releaseLock()
+  }
+}
+
 function attributableInput (data, detail) {
   const code = data?.errors?.[0]?.error ?? data?.error
   if (INPUT_ERRORS.has(code)) return true
@@ -44,10 +67,12 @@ export default class DfxClient {
         response = await this._fetch.call(globalThis, `${this._base}${path}`, { method, headers, body, signal: controller.signal, redirect: 'error' })
         redirected = response.redirected === true ||
           (typeof response.url === 'string' && response.url !== '' && new URL(response.url).origin !== new URL(this._base).origin)
-        if (!redirected) text = await response.text()
+        if (!redirected) text = await readBody(response.body)
       } catch (cause) {
-        throw new ProviderError(controller.signal.aborted ? 'DFX request timed out' : 'DFX network request failed', {
-          reason: controller.signal.aborted ? ProviderErrorReason.REQUEST_TIMEOUT : ProviderErrorReason.NETWORK_ERROR,
+        const timedOut = controller.signal.aborted
+        if (cause instanceof ResponseTooLargeError) controller.abort()
+        throw new ProviderError(timedOut ? 'DFX request timed out' : 'DFX network request failed', {
+          reason: timedOut ? ProviderErrorReason.REQUEST_TIMEOUT : ProviderErrorReason.NETWORK_ERROR,
           cause
         })
       }

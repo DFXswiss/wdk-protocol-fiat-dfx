@@ -98,8 +98,9 @@ It is appended as `external-transaction-id` after the existing widget parameters
 
 Production uses `https://api.dfx.swiss` and `https://app.dfx.swiss`.
 Sandbox uses `https://dev.api.dfx.swiss` and `https://dev.app.dfx.swiss`.
-The supplied fetch implementation must support abort signals, including response
-body reads.
+The supplied fetch implementation must support abort signals and streamed response
+bodies. The client aborts a response that exceeds 8 MiB after decompression and
+reports `NETWORK_ERROR`.
 
 `options.config.network` selects the network for a trade. Quotes use it in
 preference to the constructor network. For widget URLs it must equal the
@@ -198,9 +199,9 @@ currencies that are buyable **or** sellable. Each trading method additionally
 requires availability in its own direction. Fiat minor units come from the
 module's ISO 4217 table, keyed by exact uppercase catalog names; currencies without
 an exact table entry are excluded from lists and trade selection.
-Rows with neither `buyable === true` nor `sellable === true` are discarded before
-validation. Tradable rows remain strictly validated; malformed metadata is a
-provider error rather than a silently omitted trading asset.
+Tradable rows are validated before selection. Malformed metadata raises a
+provider error. A quote also requires the chosen asset ID to occur exactly once
+in the full asset catalog, including rows unavailable for trading.
 For case-insensitive asset collisions on the same network,
 a unique exact spelling wins; otherwise the trade fails with `ValueError`.
 Multiple matching fiat catalog rows fail with `ValueError`, including duplicate
@@ -446,8 +447,9 @@ For the integration project only, Jest starts a local HTTP server on a free
 loopback port and stops it in global teardown. Injected fetch redirects sandbox
 API URLs to that server; no external network or user environment variables are
 needed. Tests cover three catalogs, four quotes, authenticated widget URLs,
-unknown transaction IDs, smart-account sign-in, early delivery-address
-rejection and session reuse and renewal.
+unknown transaction IDs, early delivery-address rejection and session reuse
+and renewal. Smart-account cases check the submitted address, Safe signature
+form and the mapping of `Invalid signature` to `UNAUTHORIZED`.
 
 ```sh
 npm run test:integration

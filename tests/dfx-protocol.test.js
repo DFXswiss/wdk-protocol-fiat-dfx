@@ -13,7 +13,16 @@ import {
 } from '@tetherto/wdk-wallet/protocols'
 import DfxProtocol, { DfxProtocol as NamedDfxProtocol, IFiatProtocol } from '../index.js'
 import * as publicApi from '../index.js'
-import { challengeMessage, expectRequests, failure, failureSync, httpRequest as requestFixture, response } from './helpers.js'
+import { challengeMessage, expectRequests, failure, failureSync, httpRequest as requestFixture } from './helpers.js'
+
+function response (data, status = 200) {
+  const text = typeof data === 'string' ? data : JSON.stringify(data)
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    get body () { return new Response(text).body }
+  }
+}
 
 function httpRequest (...args) {
   const [url, init] = requestFixture(...args)
@@ -25,7 +34,7 @@ const getAddressMock = jest.fn()
 const signMock = jest.fn()
 const signTypedDataMock = jest.fn()
 const transportMock = jest.fn()
-const bodyTextMock = jest.fn()
+const bodyStreamMock = jest.fn()
 const timerMock = jest.fn()
 const authMock = jest.fn()
 globalThis.fetch = transportMock
@@ -51,7 +60,7 @@ class DummyTypedAccount extends DummyAccount {
 class DummyResponse {
   ok = true
   status = 200
-  text = bodyTextMock
+  get body () { return bodyStreamMock() }
 }
 
 describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
@@ -61,7 +70,7 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     signMock.mockReset()
     signTypedDataMock.mockReset()
     transportMock.mockReset()
-    bodyTextMock.mockReset()
+    bodyStreamMock.mockReset()
     timerMock.mockReset()
     authMock.mockReset()
   })
@@ -106,6 +115,20 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
   const ETH_WIDGET_REQUESTS = [...CATALOG_REQUESTS, CHALLENGE_REQUEST, ETH_AUTH_REQUEST]
   const BUY_QUOTE_REQUEST = httpRequest('/v1/buy/quote', 'PUT', '{"currency":{"name":"EUR"},"asset":{"id":1},"specialCode":"","paymentMethod":"Bank","amount":100}')
   const SELL_QUOTE_REQUEST = httpRequest('/v1/sell/quote', 'PUT', '{"currency":{"name":"EUR"},"asset":{"id":1},"specialCode":"","targetAmount":100}')
+
+  test.each([
+    ['quoteBuy', BUY_QUOTE_REQUEST],
+    ['quoteSell', SELL_QUOTE_REQUEST]
+  ])('%s requires a unique canonical asset ID across the entire catalog', async (method, quoteRequest) => {
+    const otherAsset = { ...DUMMY_ASSETS[6], id: '1e0' }
+    const { protocol } = setup({}, { 'GET /v1/asset': response([DUMMY_ASSETS[0], otherAsset]) })
+    await failure(protocol[method](OPTIONS), ProviderError, 'Ambiguous transaction asset metadata', 'INTERNAL_SERVER_ERROR')
+    expectInteractions(CATALOG_REQUESTS)
+
+    const unique = setup({}, { 'GET /v1/asset': response([DUMMY_ASSETS[0], { ...otherAsset, id: 7 }]) })
+    expect(await unique.protocol[method](OPTIONS)).toEqual(EXPECTED_QUOTE)
+    expectInteractions([...CATALOG_REQUESTS, quoteRequest])
+  })
 
   function expectInteractions (requests, signatures = [], addresses = []) {
     expectRequests(fetchMock.mock.calls, requests)
@@ -1550,9 +1573,9 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     })
 
     test.each([{ redirected: true }, { url: 'https://other.invalid/v1/auth' }])('rejects an unexpected auth response origin %# without reading the body', async flags => {
-      const { protocol } = setup({ network: 'ethereum' }, { 'POST /v1/auth': { ...flags, text: bodyTextMock } })
+      const { protocol } = setup({ network: 'ethereum' }, { 'POST /v1/auth': { ...flags, get body () { return bodyStreamMock() } } })
       await failure(protocol.buy(OPTIONS), ProviderError, 'DFX network request failed', 'NETWORK_ERROR')
-      expect(bodyTextMock).not.toHaveBeenCalled()
+      expect(bodyStreamMock).not.toHaveBeenCalled()
       expectInteractions(ETH_WIDGET_REQUESTS, [[challengeMessage(DUMMY_ADDRESS)]], [[]])
     })
 
@@ -1568,13 +1591,47 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
 
     test('maps response body transport failures to NETWORK_ERROR', async () => {
       const DUMMY_CAUSE = new TypeError('dummy-body-failure')
-      bodyTextMock.mockRejectedValue(DUMMY_CAUSE)
+      bodyStreamMock.mockReturnValue(new ReadableStream({ start (controller) { controller.error(DUMMY_CAUSE) } }))
       const DUMMY_BODY = new DummyResponse()
       const { protocol } = setup({}, { 'GET /v1/country': DUMMY_BODY })
       const error = await failure(protocol.getSupportedCountries(), ProviderError, 'DFX network request failed', 'NETWORK_ERROR')
       expect(error.cause).toBe(DUMMY_CAUSE)
-      expect(DUMMY_BODY.text).toHaveBeenCalledWith()
+      expect(bodyStreamMock).toHaveBeenCalledWith()
       expectInteractions([httpRequest('/v1/country')])
+    })
+
+    test.each([
+      [-1, true], [0, false], [1, true], [1, false]
+    ])('enforces the 8 MiB streamed body limit (offset %i, content length %s)', async (offset, withLength) => {
+      const size = 8 * 1024 * 1024 + offset
+      const stream = new ReadableStream({
+        start (controller) {
+          controller.enqueue(new TextEncoder().encode('[]'))
+          controller.enqueue(new Uint8Array(size - 2).fill(32))
+          controller.close()
+        }
+      })
+      const headers = withLength ? { 'content-length': String(size) } : {}
+      const { protocol } = setup({}, { 'GET /v1/country': new Response(stream, { headers }) })
+      if (offset > 0) {
+        await failure(protocol.getSupportedCountries(), ProviderError, 'DFX network request failed', 'NETWORK_ERROR')
+      } else {
+        expect(await protocol.getSupportedCountries()).toEqual([])
+      }
+      expectRequests(fetchMock.mock.calls, [httpRequest('/v1/country')], offset > 0)
+    })
+
+    test('handles a response with no body', async () => {
+      const { protocol } = setup({}, { 'GET /v1/country': new Response(null, { status: 204 }) })
+      await failure(protocol.getSupportedCountries(), ProviderError, 'Invalid JSON in DFX response', 'INTERNAL_SERVER_ERROR')
+      expectInteractions([httpRequest('/v1/country')])
+    })
+
+    test('counts UTF-8 bytes instead of decoded characters toward the limit', async () => {
+      const body = '["' + 'é'.repeat(4 * 1024 * 1024) + '"]'
+      const { protocol } = setup({}, { 'GET /v1/country': new Response(body) })
+      await failure(protocol.getSupportedCountries(), ProviderError, 'DFX network request failed', 'NETWORK_ERROR')
+      expectRequests(fetchMock.mock.calls, [httpRequest('/v1/country')], true)
     })
 
     test.each([[undefined, 30000], [10, 10], [10n, 10]])('aborts requests with the configured deadline %s', async (TIMEOUT, EXPECTED_DELAY) => {

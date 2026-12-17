@@ -186,17 +186,22 @@ function catalogRow (row, kind) {
   return { ...row, id: identifier(row.id) }
 }
 
+function catalogIdMatches (rows, canonicalId) {
+  return rows.filter(row => {
+    try {
+      return identifier(row?.id) === canonicalId
+    } catch {
+      return false
+    }
+  })
+}
+
+function tradableCatalog (rows, kind) {
+  return rows.filter(row => row?.buyable === true || row?.sellable === true).map(row => catalogRow(row, kind))
+}
+
 function transactionCode (rows, kind, id, name, blockchain) {
-  const canonicalId = id == null ? undefined : identifier(id)
-  const idMatches = canonicalId === undefined
-    ? []
-    : rows.filter(row => {
-      try {
-        return identifier(row?.id) === canonicalId
-      } catch {
-        return false
-      }
-    })
+  const idMatches = id == null ? [] : catalogIdMatches(rows, identifier(id))
   if (idMatches.length > 1) throw unexpected('Ambiguous transaction asset metadata')
   const [byId] = idMatches
   if (byId) {
@@ -625,7 +630,7 @@ export default class DfxProtocol extends FiatProtocol {
     const rows = await this._client._request(`/v1/${kind}`)
     if (!Array.isArray(rows)) throw unexpected()
     if (!tradable) return rows
-    return rows.filter(row => row?.buyable === true || row?.sellable === true).map(row => catalogRow(row, kind))
+    return tradableCatalog(rows, kind)
   }
 
   /** @private */
@@ -640,7 +645,8 @@ export default class DfxProtocol extends FiatProtocol {
       if (!this._config.network) throw new ValueError('network must be configured in the constructor to bind the account to a chain')
       if (network !== this._config.network) throw new ValueError('network must match the account network configured in the constructor')
     }
-    const [assets, currencies] = await Promise.all([this._catalog('asset'), this._catalog('fiat')])
+    const [catalog, currencies] = await Promise.all([this._catalog('asset', false), this._catalog('fiat')])
+    const assets = tradableCatalog(catalog, 'asset')
     const capability = direction === 'buy' ? 'buyable' : 'sellable'
     let matches = assets.filter(asset => asset.name.toLowerCase() === options.cryptoAsset.toLowerCase() && asset[capability] &&
       (network === undefined || asset.blockchain.toLowerCase() === network))
@@ -653,6 +659,8 @@ export default class DfxProtocol extends FiatProtocol {
     }
     if (matches.length > 1) throw new ValueError(`Ambiguous asset ${options.cryptoAsset}; configure network: ${networks.join(', ')}`)
     const asset = matches[0]
+    // The quote sends only the ID. Even a disabled row can make that ID ambiguous.
+    if (!widget && catalogIdMatches(catalog, asset.id).length !== 1) throw unexpected('Ambiguous transaction asset metadata')
     if (!hasDecimals(asset)) throw new ValueError(`Missing decimals for ${asset.blockchain}/${asset.name}`)
     const fiatMatches = currencies.filter(currency => fiatDecimals(currency) !== undefined && currency.name.toLowerCase() === options.fiatCurrency.toLowerCase() && currency[capability])
     if (fiatMatches.length > 1) throw new ValueError(`Ambiguous fiat currency: ${options.fiatCurrency}`)

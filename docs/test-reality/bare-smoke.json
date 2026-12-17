@@ -52,16 +52,16 @@
       "component": "Signing account",
       "status": "fake — hand-built account with fixed signatures",
       "statusKind": "fake",
-      "mechanism": "[ref 0] says the owner address, the Safe and both signatures were derived ahead of time with an ethers Wallet using private key 2 and abstractionkit SafeAccountV0_3_0 with WDK Safe 0.3.0 parameters. [ref 3] says the owner is public test key 2 and the factory data comes from abstractionkit SafeAccountV0_3_0 with the WDK Safe 0.3.0 parameters, and that the inner signature is 0x + 11 x 64 + 1b. [ref 2] is that pattern, 0x then the characters 11 repeated 64 times then 1b, and it is not a derived signature. [ref 1] returns the Safe from getAddress, returns the fixed owner signature from sign when the message is the challenge and 0x otherwise, and returns that pattern from signTypedData.",
+      "mechanism": "[ref 0] describes the owner address and owner signature derived ahead of time with an ethers Wallet using public test key 2. The Safe uses abstractionkit SafeAccountV0_3_0 with WDK Safe 0.3.0 parameters. [ref 3] describes those parameters and the inner signature pattern. [ref 2] fixes that placeholder to 0x followed by 11 repeated 64 times and then 1b. [ref 1] returns the Safe from getAddress, returns the derived owner signature from sign for the challenge and 0x otherwise, and returns the fixed placeholder from signTypedData.",
       "insteadOf": "a WDK account that signs the challenge and the Safe typed data",
       "doesNotProve": "A green run does not prove that a WDK account produces these signatures.",
       "refs": [
         {
           "file": "e2e/bare-smoke.mjs",
           "anchor": [
-            "// The deterministic public owner 0x2B5AD5c4795c026514f8317c7a215E218DcCD6cF,",
-            "// Safe and signatures were derived with ethers Wallet using private key 2 and",
-            "// abstractionkit SafeAccountV0_3_0 with WDK Safe 0.3.0 params."
+            "// The public owner and owner signature were derived with ethers Wallet using private key 2.",
+            "// The Safe uses abstractionkit SafeAccountV0_3_0 with WDK Safe 0.3.0 parameters.",
+            "// SAFE_SIGNATURE is a fixed placeholder with the shape of an EOA signature."
           ],
           "span": 3,
           "style": {

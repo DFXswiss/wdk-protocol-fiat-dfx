@@ -5,6 +5,7 @@
 # STARTER_WORKSPACE and STARTER_SCHEME override discovery. Leave them empty to use
 # the single non-Pods workspace and the single shared scheme under ios/.
 set -euo pipefail
+umask 077
 
 PINNED_STARTER_COMMIT="031e210e8d7ef322a9c3100f5aed3f4b7c6e34e6"
 STARTER_COMMIT="${STARTER_COMMIT:-$PINNED_STARTER_COMMIT}"
@@ -36,16 +37,34 @@ ROOT="$(cd "$(dirname "$0")" && pwd)"
 MODULE="$(cd "$ROOT/../.." && pwd)"
 STARTER="$ROOT/.starter"
 
+assert_clean_module() {
+  local entries porcelain
+  entries="$(git -C "$MODULE" -c core.quotePath=true ls-files -v)" || return 1
+  porcelain="$(git -C "$MODULE" status --porcelain)" || return 1
+  if [[ "$entries" =~ (^|$'\n')[Sa-z][[:blank:]] || -n "$porcelain" ]]; then
+    echo "the module tree is dirty or the Git index hides tracked files" >&2
+    return 1
+  fi
+}
+
+assert_private_directory() {
+  local info
+  if [[ -d "$1" && ! -L "$1" ]]; then
+    info="$(stat -f '%Lp:%u' "$1")" || return 1
+    if [[ "$info" == "700:$UID" ]]; then return 0; fi
+  fi
+  echo "build directory must be owned by the current user with mode 0700: $1" >&2
+  return 1
+}
+
 if [[ -e "$STARTER" ]]; then
   echo "refusing to overwrite $STARTER" >&2
   exit 1
 fi
-if [[ -n "$(git -C "$MODULE" status --porcelain)" ]]; then
-  echo "the module working tree is not clean" >&2
-  exit 1
-fi
+assert_clean_module
 module_head="$(git -C "$MODULE" rev-parse HEAD)"
 
+mkdir -m 700 "$STARTER"
 git clone --quiet https://github.com/tetherto/wdk-starter-react-native.git "$STARTER"
 git -C "$STARTER" checkout --detach "$STARTER_COMMIT"
 git -C "$STARTER" apply --index "$ROOT/starter.patch"
@@ -244,6 +263,23 @@ if [[ -z "$STARTER_SCHEME" ]]; then
 fi
 
 derived="$STARTER/.derived"
+mkdir -m 700 "$derived"
+mkdir -p -m 700 "$ROOT/out"
+assert_private_directory "$ROOT/out"
+
+# Resolve and validate the same per-user lock path used by run-sale.mjs.
+simulator_lock="$(cd "$ROOT" && node --input-type=module -e '
+import { simulatorLockPath } from "../account-lock.mjs"
+process.stdout.write(simulatorLockPath())
+')"
+if ! mkdir -m 700 "$simulator_lock"; then
+  echo "could not take simulator lock $simulator_lock (a wallet UI run or another build may hold it)" >&2
+  exit 1
+fi
+trap 'rmdir "$simulator_lock"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 xcodebuild \
   -workspace "$STARTER_WORKSPACE" \
   -scheme "$STARTER_SCHEME" \
@@ -265,6 +301,9 @@ if [[ "$count" -ne 1 ]]; then
   echo "expected one simulator app product, found $count" >&2
   exit 1
 fi
+assert_private_directory "$STARTER"
+assert_private_directory "$derived"
+assert_private_directory "$app"
 xcrun simctl terminate "$UDID" "$BUNDLE_ID" || true
 xcrun simctl uninstall "$UDID" "$BUNDLE_ID" || true
 xcrun simctl install "$UDID" "$app"
@@ -283,13 +322,8 @@ if [[ "$starter_head" != "$STARTER_COMMIT" ]]; then
 fi
 patch_sha="$(shasum -a 256 "$ROOT/starter.patch" | awk '{print $1}')"
 bundle_sha="$(shasum -a 256 "$bundle" | awk '{print $1}')"
-mkdir -p "$ROOT/out"
 rm -f "$ROOT/out/build.json"
-module_status="$(git -C "$MODULE" status --porcelain)"
-if [[ -n "$module_status" ]]; then
-  echo "the module tree changed during the build" >&2
-  exit 1
-fi
+assert_clean_module
 if [[ "$(git -C "$MODULE" rev-parse HEAD)" != "$module_head" ]]; then
   echo "the module HEAD changed during the build" >&2
   exit 1

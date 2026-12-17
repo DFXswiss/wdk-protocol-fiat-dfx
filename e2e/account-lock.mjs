@@ -3,17 +3,77 @@
 
 import { randomBytes } from 'node:crypto'
 import {
-  closeSync, constants, fstatSync, linkSync, lstatSync, mkdtempSync, openSync,
+  closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs'
-import { hostname, tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { homedir, hostname } from 'node:os'
+import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export class AccountLockError extends Error {}
 
-function accountLockPath (tempRoot, chainId, address) {
-  return join(tempRoot, `wdk-real-sell-${chainId}-${address}.lock`)
+export function lockDirectory () {
+  const parent = join(homedir(), '.wdk-protocol-fiat-dfx')
+  const root = join(parent, 'locks')
+  for (const dir of [parent, root]) {
+    try {
+      mkdirSync(dir, { mode: 0o700 })
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+    }
+    const stat = lstatSync(dir)
+    if (!stat.isDirectory() || stat.uid !== process.getuid() || (stat.mode & 0o022) !== 0) {
+      throw new AccountLockError(`not run: lock directory ${dir} must be a directory owned by the current user without group or other write access`)
+    }
+  }
+  return root
+}
+
+export function simulatorLockPath () {
+  return join(lockDirectory(), 'wdk-wallet-ui-run.lock')
+}
+
+export function extraLockPath (path) {
+  return join(lockDirectory(), `extra-${basename(path)}.lock`)
+}
+
+function accountLockPath (root, chainId, address) {
+  return join(root, `wdk-real-sell-${chainId}-${address}.lock`)
+}
+
+function removalCommand (chainId, address, owner) {
+  return `node e2e/account-lock.mjs --remove --chain-id ${chainId} --account ${address} --owner-pid ${owner.pid} --owner-started ${owner.startedAt} --confirm-stopped`
+}
+
+export function trackSend () {
+  let pending = false
+  const hashes = new Set()
+  const noteHash = hash => {
+    if (typeof hash === 'string' && /^0x[0-9a-f]{64}$/i.test(hash)) hashes.add(hash.toLowerCase())
+  }
+  return {
+    begin () { pending = true },
+    noteHash,
+    noteError (error) {
+      if (!pending) return
+      const causes = new Set([error])
+      for (const cause of causes) {
+        if (!cause || typeof cause !== 'object') continue
+        noteHash(cause.hash)
+        noteHash(cause.transactionHash)
+        noteHash(cause.userOperationHash)
+        noteHash(cause.userOpHash)
+        noteHash(cause.receipt?.hash)
+        noteHash(cause.receipt?.transactionHash)
+        noteHash(cause.transaction?.hash)
+        if (cause.cause) causes.add(cause.cause)
+      }
+    },
+    finish (status) {
+      if (status === 0 || status === 1 || status === 0n || status === 1n) pending = false
+    },
+    release (lock) { lock?.(pending ? hashes : undefined) }
+  }
 }
 
 function readRecord (path) {
@@ -54,13 +114,13 @@ function heldLockError (lockPath, chainId, address, stat) {
   } else if (stat && !stat.isFile()) {
     recovery = 'inspect the non-regular entry and remove it by hand'
   } else if (owner) {
-    recovery = `run node e2e/account-lock.mjs --remove --chain-id ${chainId} --account ${address} --owner-pid ${owner.pid} --owner-started ${owner.startedAt} --confirm-stopped from the repository root`
+    recovery = `run ${removalCommand(chainId, address, owner)} from the repository root`
   }
   return new AccountLockError(`not run: account lock ${lockPath} is held${location}${details}. A send by that run may still be pending. Confirm the run has stopped, check the account's pending transactions and, for a smart account, the bundler's pending user operations. Once none are pending, ${recovery}.`)
 }
 
-function publishOwner (tempRoot, lockPath, owner) {
-  const pending = mkdtempSync(join(tempRoot, '.wdk-account-lock-'))
+function publishOwner (root, lockPath, owner) {
+  const pending = mkdtempSync(join(root, '.wdk-account-lock-'))
   try {
     const stagedOwner = join(pending, 'owner.json')
     writeFileSync(stagedOwner, JSON.stringify(owner), { flag: 'wx', mode: 0o600 })
@@ -112,9 +172,9 @@ function withGuard (guardPath, action) {
 
 export async function acquireAccountLock ({ chainId, account, script }) {
   const address = account.toLowerCase()
-  const tempRoot = tmpdir()
-  const lockPath = accountLockPath(tempRoot, chainId, address)
   try {
+    const root = lockDirectory()
+    const lockPath = accountLockPath(root, chainId, address)
     const stat = lstatSync(lockPath, { throwIfNoEntry: false })
     if (stat) throw heldLockError(lockPath, chainId, address, stat)
 
@@ -125,10 +185,16 @@ export async function acquireAccountLock ({ chainId, account, script }) {
       host: hostname(),
       token: randomBytes(16).toString('hex')
     }
-    if (!publishOwner(tempRoot, lockPath, owner)) throw heldLockError(lockPath, chainId, address)
+    if (!publishOwner(root, lockPath, owner)) throw heldLockError(lockPath, chainId, address)
 
-    return () => {
+    return pendingHashes => {
+      if (pendingHashes !== undefined) {
+        console.error(`Account lock ${JSON.stringify(lockPath)} retained because a send may still be pending. Known transaction or user-operation hashes: ${[...pendingHashes].join(', ') || 'none'}.`)
+        console.error(`After confirming the run has stopped and no transaction or user operation is pending, run ${removalCommand(chainId, address, owner)} from the repository root.`)
+        return
+      }
       try {
+        if (lockDirectory() !== root) throw new Error('Lock directory changed')
         const result = withGuard(`${lockPath}.guard`, () => {
           if (readOwner(lockPath)?.token === owner.token) unlinkSync(lockPath)
         })
@@ -183,9 +249,11 @@ function removeAccountLock (args) {
     return 2
   }
 
-  const lockPath = accountLockPath(tmpdir(), options.chainId, options.address)
-  const guardPath = `${lockPath}.guard`
+  let lockPath
+  let guardPath
   try {
+    lockPath = accountLockPath(lockDirectory(), options.chainId, options.address)
+    guardPath = `${lockPath}.guard`
     const status = withGuard(guardPath, () => {
       const stat = lstatSync(lockPath, { throwIfNoEntry: false })
       if (!stat) {
@@ -211,8 +279,9 @@ function removeAccountLock (args) {
     })
     if (status !== null) return status
     console.error(`Guard ${JSON.stringify(guardPath)} is held. A release or removal may be running. If a crash left the guard, remove it by hand only after confirming that no run, release or removal is active.`)
-  } catch {
-    console.error(`Could not remove account lock ${JSON.stringify(lockPath)}. Inspect it and guard ${JSON.stringify(guardPath)} before recovery.`)
+  } catch (error) {
+    if (error instanceof AccountLockError) console.error(error.message)
+    else console.error(`Could not remove account lock ${JSON.stringify(lockPath)}. Inspect it and guard ${JSON.stringify(guardPath)} before recovery.`)
   }
   return 3
 }

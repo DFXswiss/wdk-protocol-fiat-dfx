@@ -21,7 +21,7 @@ import {
 import { SafeAccountV0_3_0 } from 'abstractionkit'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import WalletManagerEvmErc4337, { WalletAccountReadOnlyEvmErc4337 } from '@tetherto/wdk-wallet-evm-erc-4337'
-import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
+import { acquireAccountLock, AccountLockError, trackSend } from './account-lock.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -205,14 +205,21 @@ class ReceiptTimeout extends Error {
   }
 }
 
-async function waitForReceipt (provider, hash, timeout) {
+async function waitForReceipt (provider, hash, timeout, send) {
+  const deadline = Date.now() + timeout
   let timer
   try {
-    const deadline = new Promise(resolve => { timer = setTimeout(resolve, timeout, null) })
-    const receipt = await Promise.race([provider.waitForTransaction(hash, 1, timeout), deadline])
-    if (receipt) return receipt
+    const timedOut = new Promise(resolve => { timer = setTimeout(resolve, timeout, null) })
+    const receipt = await Promise.race([provider.waitForTransaction(hash, 1, timeout), timedOut])
+    if (receipt && Date.now() < deadline) {
+      if (receipt.hash?.toLowerCase() !== hash.toLowerCase() || receipt.logs.some(log => log.removed === true)) {
+        throw new Error('Receipt has an unexpected hash or removed log')
+      }
+      return receipt
+    }
   } catch (error) {
     if (error.code !== 'TIMEOUT') throw error
+    send.noteError(error)
   } finally {
     clearTimeout(timer)
   }
@@ -223,12 +230,11 @@ async function main () {
   let seed
   let provider
   const locks = []
-  let unresolved = false
+  const send = trackSend()
   const releaseLock = () => {
-    if (unresolved) return
     let failure
     while (locks.length) {
-      try { locks.pop()() } catch (error) { failure ??= error }
+      try { send.release(locks.pop()) } catch (error) { failure ??= error }
     }
     if (failure) throw failure
   }
@@ -386,6 +392,7 @@ async function main () {
     let deploymentReceipt
     if (!deployed) {
       const deploymentNonce = await provider.getTransactionCount(owner, 'pending')
+      send.begin()
       const sent = await ownerAccount.sendTransaction({
         to: factory,
         data: factoryData,
@@ -396,8 +403,10 @@ async function main () {
         maxPriorityFeePerGas: priorityFeeWei
       })
       deploymentHash = acceptedHash(sent)
+      send.noteHash(deploymentHash)
       console.log(`Deployment transaction: ${deploymentHash}`)
-      deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs)
+      deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs, send)
+      send.finish(deploymentReceipt.status)
       requireStatusOne(deploymentReceipt, 'Safe deployment')
       let deployedCode = '0x'
       for (let attempt = 0; attempt < 10; attempt++) {
@@ -429,6 +438,7 @@ async function main () {
     console.log(`Pre-transfer L1 fee upper bound: ${formatEther(transferL1Fee)} ETH`)
     console.log(`Pre-transfer estimated cost: ${formatEther(transferEstimatedCost)} ETH`)
     const transferNonce = await provider.getTransactionCount(owner, 'pending')
+    send.begin()
     const transferSent = await ownerAccount.sendTransaction({
       to: safe,
       data: sendExecData,
@@ -440,8 +450,10 @@ async function main () {
       maxPriorityFeePerGas: priorityFeeWei
     })
     const transferHash = acceptedHash(transferSent)
+    send.noteHash(transferHash)
     console.log(`Transfer transaction: ${transferHash}`)
-    const transferReceipt = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs)
+    const transferReceipt = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs, send)
+    send.finish(transferReceipt.status)
     requireStatusOne(transferReceipt, 'Safe asset transfer')
 
     const safeBalanceAfter = await readBalance(safe)
@@ -472,8 +484,9 @@ async function main () {
     console.log(`Unreported difference: ${formatEther(ownerEthSpent - actualGasCost)} ETH`)
     console.log(`Owner ETH spent: ${formatEther(ownerEthSpent)} ETH`)
   } catch (error) {
+    send.noteError(error)
     const notRun = error instanceof NotRunError || error instanceof AccountLockError
-    unresolved = error instanceof ReceiptTimeout
+    const unresolved = error instanceof ReceiptTimeout
     if (unresolved) console.error(`safe-rescue failed: receipt deadline reached for unresolved transaction ${error.hash}`)
     else console.error((notRun ? '' : 'safe-rescue failed: ') + maskSensitiveText(error?.message ?? error, seed))
     process.exitCode = error instanceof UsageError ? 2 : notRun ? 3 : unresolved ? 4 : 1

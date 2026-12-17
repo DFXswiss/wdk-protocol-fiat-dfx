@@ -23,7 +23,7 @@ import { AbiCoder, Contract, JsonRpcProvider, formatUnits, getAddress, id, isAdd
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../src/constants.js'
 import { numberText, parseNumbers } from '../src/json.js'
-import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
+import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
 
 const require = createRequire(import.meta.url)
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -53,8 +53,7 @@ class UsageError extends Error {}
 class NotRunError extends Error {}
 
 const secrets = []
-const transactionAmounts = new WeakMap()
-const state = { lockHeld: false, lockDir: '', accountLocks: [], provider: null, browser: null, out: null, receiptBlock: 0, retries: 0, explorerReloads: 0, chainId: 0n, asset: null }
+const state = { lockHeld: false, lockDir: '', accountLocks: [], send: trackSend(), provider: null, browser: null, out: null, receiptBlock: 0, retries: 0, explorerReloads: 0, chainId: 0n, asset: null }
 
 function redact (value) {
   let text = String(value ?? 'Unknown error')
@@ -97,11 +96,9 @@ function compact (value) {
 }
 
 function amountInUnits (value, decimals) {
-  if (typeof value !== 'string' && typeof value !== 'number') return null
-  const text = String(value)
-  const match = /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(text)
+  const match = typeof value === 'string' && /^(\d+)(?:\.(\d+))?(?![\s\S])/.exec(value)
   if (!match || (match[2]?.length ?? 0) > decimals) return null
-  return parseUnits(text, decimals)
+  return parseUnits(value, decimals)
 }
 
 function amountIsSale (actual, base, decimals) {
@@ -433,6 +430,11 @@ function git (args) {
   }).trim()
 }
 
+function workingTreeIsClean () {
+  const entries = git(['ls-files', '-v', '-z']).split('\0')
+  return !entries.some(entry => /^[Sa-z] /.test(entry)) && git(['status', '--porcelain']) === ''
+}
+
 function invocation () {
   const parts = [process.argv[0], process.argv[1]]
   for (let i = 2; i < process.argv.length; i++) {
@@ -512,7 +514,7 @@ async function readVersion (preflight) {
 
 function releaseLocks (onError) {
   while (state.accountLocks.length) {
-    try { state.accountLocks.pop()() } catch (error) { onError(error) }
+    try { state.send.release(state.accountLocks.pop()) } catch (error) { onError(error) }
   }
   if (state.lockHeld) {
     try {
@@ -531,9 +533,10 @@ function installSignalHandlers () {
   process.once('SIGTERM', () => onSignal('SIGTERM'))
 }
 
-function takeLock (dir) {
+function takeLock (path) {
+  const dir = extraLockPath(path)
   try {
-    mkdirSync(dir)
+    mkdirSync(dir, { mode: 0o700 })
   } catch (error) {
     if (error.code === 'EEXIST') throw new Error('wallet locked')
     throw new Error(`cannot create lock (${error.code || 'failed'})`)
@@ -667,15 +670,19 @@ function paymentCandidate (capture, ext, iban, spec) {
   return true
 }
 
-function paymentFacts (capture) {
+function paymentFacts (capture, account) {
   const body = capture.body
   if (typeof body.id !== 'number' || !Number.isFinite(body.id)) throw new Error('paymentInfos response has no id')
   if (typeof body.depositAddress !== 'string' || !isAddress(body.depositAddress)) {
     throw new Error('paymentInfos depositAddress is not an address')
   }
+  const depositAddress = getAddress(body.depositAddress)
+  if (/^0x0{40}$/.test(depositAddress) || depositAddress === account) {
+    throw new Error('paymentInfos depositAddress is zero or the sending account')
+  }
   return {
     id: body.id,
-    depositAddress: getAddress(body.depositAddress),
+    depositAddress,
     currency: currencyCode(body.currency)
   }
 }
@@ -797,7 +804,7 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
       if (latest) {
         let next = null
         try {
-          next = paymentFacts(latest)
+          next = paymentFacts(latest, tools.accountAddress)
         } catch (error) {
           rejected = error
           stableKey = null
@@ -840,7 +847,7 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
     let confirmedKey = null
     if (latest) {
       try {
-        const confirmed = paymentFacts(latest)
+        const confirmed = paymentFacts(latest, tools.accountAddress)
         confirmedKey = `${matches.length}:${confirmed.id}:${confirmed.depositAddress}:${confirmed.currency}`
       } catch {
         confirmedKey = null
@@ -858,16 +865,40 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
   }
 }
 
+async function readBeforeDeadline (deadline, read, message) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new Error(message)
+  const signal = AbortSignal.timeout(remaining)
+  let onAbort
+  const timeout = new Promise((resolve, reject) => {
+    onAbort = () => reject(new Error(message))
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    const result = await Promise.race([read(), timeout])
+    if (Date.now() >= deadline) throw new Error(message)
+    return result
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
 async function waitForReceipt (provider, hash) {
   const deadline = Date.now() + RECEIPT_TIMEOUT_MS
-  while (Date.now() <= deadline) {
-    const receipt = await provider.getTransactionReceipt(hash)
-    if (receipt) return receipt
+  const timeoutMessage = `Receipt for ${hash} was not available within 4 minutes`
+  while (Date.now() < deadline) {
+    const receipt = await readBeforeDeadline(deadline, () => provider.getTransactionReceipt(hash), timeoutMessage)
+    if (receipt) {
+      if (receipt.hash?.toLowerCase() !== hash.toLowerCase() || receipt.logs.some(log => log.removed === true)) {
+        throw new Error('Receipt has an unexpected hash or removed log')
+      }
+      return receipt
+    }
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     await delay(Math.min(2_000, remaining))
   }
-  throw new Error(`Receipt for ${hash} was not available within 4 minutes`)
+  throw new Error(timeoutMessage)
 }
 
 function addressOf (topic) {
@@ -914,7 +945,7 @@ async function readAtBlock (blockNumber, read) {
   const deadline = Date.now() + 60_000
   while (true) {
     try {
-      return await read()
+      return await readBeforeDeadline(deadline, read, 'Fixed-block read deadline reached')
     } catch (error) {
       const pending = [error]
       const seen = new Set()
@@ -963,38 +994,47 @@ function assertAfter (spec, before, after, gasCost) {
   }
 }
 
-async function readTransactionList (response) {
+async function readTransactionList (session, deadline) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) throw new Error('Transaction list deadline reached')
+  const response = await fetch(`${API}/v1/transaction`, {
+    redirect: 'error',
+    signal: AbortSignal.timeout(Math.min(remaining, 20_000)),
+    headers: { authorization: `Bearer ${session}` }
+  })
+  if (Date.now() >= deadline) throw new Error('Transaction list deadline reached')
+  if (!response.ok) throw new Error(`GET /v1/transaction HTTP ${response.status}`)
   const text = await response.text()
   const rows = JSON.parse(text)
   if (!Array.isArray(rows)) throw new Error('GET /v1/transaction did not return a list')
   const exact = parseNumbers(text)
-  // Keep the original record fields and types in evidence while checking the exact wire amounts.
+  // Keep the original record fields and the exact decimal text of each amount.
   for (const [index, row] of rows.entries()) {
-    if (row && typeof row === 'object') transactionAmounts.set(row, exact[index])
+    if (row && typeof row === 'object' && !Array.isArray(row)) {
+      row.inputAmount = numberText(exact[index].inputAmount)
+      row.outputAmount = numberText(exact[index].outputAmount)
+    }
   }
+  if (Date.now() >= deadline) throw new Error('Transaction list deadline reached')
   return rows
 }
 
 async function findTransaction (session, hash) {
   const deadline = Date.now() + BACKEND_TIMEOUT_MS
   let lastError = null
-  while (true) {
+  while (Date.now() < deadline) {
     let hits
     try {
-      const response = await fetch(`${API}/v1/transaction`, {
-        redirect: 'error',
-        signal: AbortSignal.timeout(20_000),
-        headers: { authorization: `Bearer ${session}` }
-      })
-      if (!response.ok) throw new Error(`GET /v1/transaction HTTP ${response.status}`)
-      const body = await readTransactionList(response)
+      const body = await readTransactionList(session, deadline)
       hits = body.filter(entry => String(entry?.inputTxId ?? '').toLowerCase() === hash.toLowerCase())
+      if (Date.now() >= deadline) break
       if (hits.length <= 1) {
         const found = hits[0]
         if (found) return found
         lastError = null
       }
     } catch (error) {
+      state.send.noteError(error)
       lastError = error
     }
     if (hits && hits.length > 1) throw new Error(`GET /v1/transaction returned ${hits.length} rows for this inputTxId`)
@@ -1009,7 +1049,7 @@ async function findTransaction (session, hash) {
 function assertBackend (entry, spec, ext) {
   if (entry.type !== 'Sell') throw new Error(`Backend type is ${entry.type}; expected Sell`)
   if (entry.inputAsset !== spec.asset) throw new Error(`Backend inputAsset is ${entry.inputAsset}; expected ${spec.asset}`)
-  if (!amountIsSale(numberText(transactionAmounts.get(entry)?.inputAmount), spec.amount, spec.decimals)) {
+  if (!amountIsSale(entry.inputAmount, spec.amount, spec.decimals)) {
     throw new Error(`Backend inputAmount does not match ${formatUnits(spec.amount, spec.decimals)}`)
   }
   if (entry.externalTransactionId !== ext) throw new Error('Backend externalTransactionId does not match')
@@ -1029,7 +1069,7 @@ function assertBackend (entry, spec, ext) {
 }
 
 function assertSellPayout (entry) {
-  const amount = amountInUnits(numberText(transactionAmounts.get(entry)?.outputAmount), 2)
+  const amount = amountInUnits(entry.outputAmount, 2)
   if (amount === null || amount <= 0n) throw new Error('Backend outputAmount is not a positive EUR amount with at most two decimal places')
   if (entry.outputAsset !== 'EUR') throw new Error(`Backend outputAsset is ${entry.outputAsset}; expected EUR`)
 }
@@ -1057,29 +1097,25 @@ async function followTransaction (tools, session, hash, spec, ext, uid, currency
       assertSellPayout(entry)
       return await assertBookedModuleStatus(tools, session, hash, spec, ext, currency, entry)
     }
-    if (Date.now() + 30_000 > deadline) throw new Error('Follow timed out before payout')
+    if (Date.now() + 30_000 >= deadline) throw new Error('Follow timed out before payout')
     await delay(30_000)
-    entry = await readFollowTransaction(session, hash, Math.min(20_000, Math.max(1, deadline - Date.now())))
+    if (Date.now() >= deadline) throw new Error('Follow timed out before payout')
+    entry = await readFollowTransaction(session, hash, deadline)
     const checked = assertBackend(entry, spec, ext)
     if (checked.uid !== uid) throw new Error('Follow transaction uid changed')
   }
 }
 
-async function readFollowTransaction (session, hash, timeout) {
-  const response = await fetch(`${API}/v1/transaction`, {
-    redirect: 'error',
-    signal: AbortSignal.timeout(timeout),
-    headers: { authorization: `Bearer ${session}` }
-  })
-  if (!response.ok) throw new Error(`GET /v1/transaction HTTP ${response.status}`)
-  const body = await readTransactionList(response)
+async function readFollowTransaction (session, hash, deadline = Date.now() + 20_000) {
+  const body = await readTransactionList(session, deadline)
   const hits = body.filter(item => String(item?.inputTxId ?? '').toLowerCase() === hash.toLowerCase())
+  if (Date.now() >= deadline) throw new Error('Transaction list deadline reached')
   if (hits.length !== 1) throw new Error(`Follow found ${hits.length} rows for this inputTxId`)
   return hits[0]
 }
 
 async function refreshCompletedSale (session, hash, spec, ext, entry) {
-  const current = await readFollowTransaction(session, hash, 20_000)
+  const current = await readFollowTransaction(session, hash)
   const checked = assertBackend(current, spec, ext)
   if (entry.state !== 'PayoutInProgress' || checked.state !== 'Completed' || checked.uid !== entry.uid || checked.id !== entry.id) {
     throw new Error('Backend did not confirm the same sale advancing to Completed')
@@ -1149,12 +1185,14 @@ async function writeRecord (path, record) {
 }
 
 async function sendOnce (account, spec, depositAddress) {
+  state.send.begin()
   const sent = spec.asset === 'USDT'
     ? await account.transfer({ token: USDT, recipient: depositAddress, amount: spec.amount })
     : await account.sendTransaction({ to: depositAddress, value: spec.amount })
   if (typeof sent?.hash !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(sent.hash)) {
     throw new Error('WDK did not return a transaction hash')
   }
+  state.send.noteHash(sent.hash)
   return sent.hash
 }
 
@@ -1195,19 +1233,25 @@ async function checkBundler (url) {
 
 async function waitForUserOperation (account, hash) {
   const deadline = Date.now() + RECEIPT_TIMEOUT_MS
+  const timeoutMessage = `User operation ${hash} was not included within 4 minutes`
   let previousReadError
-  while (Date.now() <= deadline) {
+  while (Date.now() < deadline) {
     if (previousReadError) recordRetry('waitForUserOperation', previousReadError)
     let receipt
     let readError
-    try { receipt = await account.getUserOperationReceipt(hash) } catch (error) { readError = error }
+    try {
+      receipt = await readBeforeDeadline(deadline, () => account.getUserOperationReceipt(hash), timeoutMessage)
+    } catch (error) {
+      state.send.noteError(error)
+      readError = error
+    }
     if (receipt) return receipt
     const remaining = deadline - Date.now()
     if (remaining <= 0) break
     await delay(Math.min(2_000, remaining))
     previousReadError = readError
   }
-  throw new Error(`User operation ${hash} was not included within 4 minutes`)
+  throw new Error(timeoutMessage)
 }
 
 function assertUserOperation (receipt, hash, safe) {
@@ -1218,6 +1262,7 @@ function assertUserOperation (receipt, hash, safe) {
     throw new Error('Expected exactly one UserOperationEvent for the hash and Safe')
   }
   const [, success, gasCost] = AbiCoder.defaultAbiCoder().decode(['uint256', 'bool', 'uint256', 'uint256'], matches[0].data)
+  state.send.finish(receipt.status)
   if (success !== true) throw new Error('UserOperationEvent success is false')
   return gasCost
 }
@@ -1237,6 +1282,7 @@ async function fundSafe (eoa, safe, cases, provider, usdt, evidence, tools) {
     const hash = await sendOnce(eoa, spec, safe)
     emit({ step: 'funding-send', asset: spec.asset, ok: true, hash })
     const receipt = await waitForReceipt(provider, hash)
+    state.send.finish(receipt.status)
     state.receiptBlock = Math.max(state.receiptBlock, receipt.blockNumber)
     if (receipt.status !== 1) throw new Error(`Funding receipt ${hash} status is not 1`)
     fundingBlock = receipt.blockNumber
@@ -1369,16 +1415,23 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
 
     step = 'receipt'
     let hash = sentHash
+    let userReceipt
     if (tools.kind === 'smart') {
-      const userReceipt = await waitForUserOperation(tools.account, sentHash)
-      if (userReceipt.success !== true || !/^0x[0-9a-fA-F]{64}$/.test(userReceipt.receipt?.transactionHash || '')) throw new Error('Bundler receipt failed or has no transaction hash')
+      userReceipt = await waitForUserOperation(tools.account, sentHash)
+      if (!/^0x[0-9a-fA-F]{64}$/.test(userReceipt.receipt?.transactionHash || '')) throw new Error('Bundler receipt has no transaction hash')
       hash = userReceipt.receipt.transactionHash
+      state.send.noteHash(hash)
+      if (userReceipt.logs?.some(log => log.removed === true) || userReceipt.receipt.logs?.some(log => log.removed === true)) {
+        throw new Error('Bundler receipt contains a removed log')
+      }
     }
     const receipt = await waitForReceipt(tools.provider, hash)
+    if (tools.kind !== 'smart') state.send.finish(receipt.status)
     state.receiptBlock = Math.max(state.receiptBlock, receipt.blockNumber)
     let gasCost
     if (tools.kind === 'smart') {
       gasCost = assertUserOperation(receipt, sentHash, tools.accountAddress)
+      if (userReceipt.success !== true) throw new Error('Bundler receipt reports a failed user operation')
       if (spec.asset === 'USDT') assertTransfer(receipt, tools.accountAddress, payment.depositAddress, spec.amount)
     } else {
       gasCost = (await assertChain(tools.provider, hash, receipt, spec, tools.accountAddress, payment.depositAddress)).gasCost
@@ -1506,6 +1559,7 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
     if (tools.caseShots.length) sell.screenshots = tools.caseShots
     evidence.txs.push(sell)
   } catch (error) {
+    state.send.noteError(error)
     if (tools.kind === 'smart' && step === 'send') {
       let context = ''
       try {
@@ -1565,7 +1619,7 @@ async function main () {
 
   const started = await readVersion(true)
   const head = git(['rev-parse', 'HEAD'])
-  if (options.send && git(['status', '--porcelain']) !== '') throw new Error('the working tree is not clean, so the run would not belong to a commit')
+  if (options.send && !workingTreeIsClean()) throw new Error('the working tree is not clean or the Git index hides tracked files')
   assertModuleCopy()
   emit({ step: 'version', asset: null, ok: true, commit: started.commit, startedAt: started.startedAt })
 
@@ -1663,7 +1717,7 @@ async function main () {
     return
   }
   if (!evidence.widgetOrigin) throw new Error('Sell URL origin was not measured')
-  const workingTreeClean = git(['status', '--porcelain']) === ''
+  const workingTreeClean = workingTreeIsClean()
   if (state.retries > 0) throw new Error(`Run is not evidence: ${state.retries} read retries`)
   if (!workingTreeClean) throw new Error('Run is not evidence: the working tree changed during the run')
   const wallets = [{ name: '@tetherto/wdk-wallet-evm', version: packageVersion('@tetherto/wdk-wallet-evm') }]
@@ -1693,6 +1747,7 @@ async function main () {
 try {
   await main()
 } catch (error) {
+  state.send.noteError(error)
   const message = redact(error?.message ?? error)
   const code = error instanceof UsageError ? 2 : error instanceof NotRunError || error instanceof AccountLockError ? 3 : 1
   try { emit({ step: 'error', ok: false, error: message, exitCode: code }) } catch { process.stdout.write(JSON.stringify({ step: 'error', error: 'Output failed', exitCode: code }) + '\n') }

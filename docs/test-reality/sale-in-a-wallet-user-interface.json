@@ -8,7 +8,7 @@
         "response = await fetch(`${apiOrigin()}/v1/transaction`, {",
         "headers: { authorization: `Bearer ${session}`, accept: 'application/json' },",
         "redirect: 'error',",
-        "signal: AbortSignal.timeout(30_000)",
+        "signal: AbortSignal.timeout(Math.min(remaining, 30_000))",
         "})"
       ],
       "span": 5,
@@ -360,19 +360,20 @@
       "heading": null,
       "headingLevel": null,
       "component": "Sale deposit address before wallet confirmation",
-      "status": "real — DFX payment information and the wallet clipboard",
+      "status": "real — active DFX sell route and the wallet clipboard",
       "statusKind": "real",
-      "mechanism": "[ref 0] requests payment information for the chosen asset, amount and payout account using the runner session. This call creates a DFX transaction request before a transfer is made. [ref 1] matches the full API address to the normalized clipboard address and records that API address before flow 2.",
-      "insteadOf": "The widget obtains payment information from the same API. The runner makes an additional request to independently check the recipient.",
+      "mechanism": "[ref 0] reads the account's sell routes with an authenticated GET request. [ref 1] requires exactly one active route whose blockchain, normalized payout IBAN and normalized deposit address match the run. The runner records that route's ID and deposit address before flow 2.",
+      "insteadOf": "The widget obtains real payment information. The runner checks the recipient independently against the existing route.",
       "doesNotProve": "A successful address comparison does not prove that the wallet sent a transaction.",
       "refs": [
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "const response = await fetch(`${apiOrigin()}/v1/sell/paymentInfos`, {",
-            "method: 'PUT',"
+            "const response = await fetch(`${apiOrigin()}/v1/sell`, {",
+            "method: 'GET',",
+            "headers: { authorization: `Bearer ${session}`, accept: 'application/json' },"
           ],
-          "span": 2,
+          "span": 3,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -381,11 +382,12 @@
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "const address = getAddress(info.depositAddress)",
-            "if (address !== clipboardAddress) throw new Error()",
-            "state.evidence.apiDepositAddress = address"
+            "const matches = routes.filter(route => route?.active === true && route.blockchain === blockchain &&",
+            "typeof route.iban === 'string' && compact(route.iban).toUpperCase() === compact(iban).toUpperCase() &&",
+            "getAddress(route.deposit?.address) === clipboardAddress)",
+            "if (matches.length !== 1) throw new Error()"
           ],
-          "span": 3,
+          "span": 4,
           "style": {
             "kind": "abs",
             "backtick": true

@@ -20,7 +20,7 @@ import {
 } from 'ethers'
 import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
-import { acquireAccountLock, AccountLockError } from './account-lock.mjs'
+import { acquireAccountLock, AccountLockError, trackSend } from './account-lock.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -228,13 +228,31 @@ async function assertBundler (url) {
   }
 }
 
-async function waitForUserOperation (account, hash) {
+async function readUserOperationBeforeDeadline (account, hash, deadline) {
+  const remaining = deadline - Date.now()
+  if (remaining <= 0) return null
+  const signal = AbortSignal.timeout(remaining)
+  let onAbort
+  const timeout = new Promise(resolve => {
+    onAbort = () => resolve(null)
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+  try {
+    const receipt = await Promise.race([account.getUserOperationReceipt(hash), timeout])
+    return Date.now() < deadline ? receipt : null
+  } finally {
+    signal.removeEventListener('abort', onAbort)
+  }
+}
+
+async function waitForUserOperation (account, hash, send) {
   const deadline = Date.now() + RECEIPT_TIMEOUT_MS
   let receipt = null
-  while (Date.now() <= deadline) {
+  while (Date.now() < deadline) {
     try {
-      receipt = await account.getUserOperationReceipt(hash)
-    } catch {
+      receipt = await readUserOperationBeforeDeadline(account, hash, deadline)
+    } catch (error) {
+      send.noteError(error)
       // Not included yet. A bundler error is not a terminal failure until the deadline.
       receipt = null
     }
@@ -267,10 +285,11 @@ async function main () {
   let seed
   let provider
   const locks = []
+  const send = trackSend()
   const releaseLock = () => {
     let failure
     while (locks.length) {
-      try { locks.pop()() } catch (error) { failure ??= error }
+      try { send.release(locks.pop()) } catch (error) { failure ??= error }
     }
     if (failure) throw failure
   }
@@ -405,6 +424,7 @@ async function main () {
       throw new Error(`Safe ETH plus EntryPoint balance ${formatEther(gasBudget)} is below ${reason} ${formatEther(requiredGas)}`)
     }
 
+    send.begin()
     const sent = options.native
       ? await account.sendTransaction({ to: options.to, value: amount })
       : await account.transfer({ token: options.token, recipient: options.to, amount })
@@ -412,18 +432,24 @@ async function main () {
       throw new Error('WDK did not return a user operation hash')
     }
     const userOpHash = sent.hash
+    send.noteHash(userOpHash)
     console.log(`User operation: ${userOpHash}`)
-    const userOpReceipt = await waitForUserOperation(account, userOpHash)
+    const userOpReceipt = await waitForUserOperation(account, userOpHash, send)
     // abstractionkit nests the Ethereum receipt; the user-operation object itself has no transactionHash.
     const txHash = userOpReceipt.receipt && userOpReceipt.receipt.transactionHash
-    if (!txHash) throw new Error(`User operation receipt for ${userOpHash} has no transaction hash`)
+    if (typeof txHash !== 'string' || !/^0x[0-9a-f]{64}$/i.test(txHash)) throw new Error(`User operation receipt for ${userOpHash} has no transaction hash`)
+    send.noteHash(txHash)
     const txReceipt = await provider.getTransactionReceipt(txHash)
-    if (!txReceipt || txReceipt.status !== 1) {
+    if (!txReceipt || txReceipt.hash?.toLowerCase() !== txHash.toLowerCase() || txReceipt.logs.some(log => log.removed === true)) {
+      throw new Error(`Bundling transaction ${txHash} has no matching receipt`)
+    }
+    if (txReceipt.status !== 1) {
       throw new Error(`Bundling transaction ${txHash} failed (receipt status was not 1)`)
     }
     const decoded = userOperationLog(txReceipt, userOpHash, safe)
     const eventSuccess = decoded[1]
     const actualGasCost = decoded[2]
+    send.finish(txReceipt.status)
     if (eventSuccess !== true) throw new Error(`UserOperationEvent success is ${eventSuccess}`)
     if (userOpReceipt.success !== true) throw new Error(`Bundler receipt success is ${userOpReceipt.success}`)
 
@@ -483,6 +509,7 @@ async function main () {
       recipientBalanceAfter: recipientAfter.toString()
     }))
   } catch (error) {
+    send.noteError(error)
     const notRun = error instanceof NotRunError || error instanceof AccountLockError
     console.error((notRun ? '' : 'bundler-send failed: ') + maskSensitiveText(error?.message ?? error, seed))
     process.exitCode = error instanceof UsageError ? 2 : notRun ? 3 : 1
