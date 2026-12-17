@@ -1,0 +1,590 @@
+{
+  "title": "Sale in a wallet user interface",
+  "scope": "e2e/wallet-ui/ runs two targets from the patched starter wallet. The default target sells 1 USDT or 0.0001 ETH on Sepolia. --target production-polygon sells the given USDT amount on Polygon against the production API [ref 2] and binds the runner protocol to environment production [ref 3]. The runner reads the transaction list [ref 0] and keeps the row whose inputTxId is that hash [ref 1]. It does not send the hash in that request. The chain transfer, the wallet send and that recognition are executed. --target production-polygon uses the production API and the account holder's saved bank account [ref 4] with the same patched wallet, Maestro and simulator. On both targets observation of the sale ends at booking (PayoutInProgress or Completed). The bank payout is not observed. The runner also has a purchase mode (--buy) [ref 5] and a read-only rehearsal (--rehearse) [ref 6].",
+  "refs": [
+    {
+      "file": "e2e/wallet-ui/run-sale.mjs",
+      "anchor": [
+        "response = await fetch(`${apiOrigin()}/v1/transaction`, {",
+        "headers: { authorization: `Bearer ${session}`, accept: 'application/json' },",
+        "redirect: 'error',",
+        "signal: AbortSignal.timeout(Math.min(remaining, 30_000))",
+        "})"
+      ],
+      "span": 5,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/wallet-ui/run-sale.mjs",
+      "anchor": [
+        "const hits = rows.filter(row => isTransactionHash(row?.inputTxId) && row.inputTxId.toLowerCase() === hash)"
+      ],
+      "span": 1,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/wallet-ui/run-sale.mjs",
+      "anchor": [
+        "const PRODUCTION_API = 'https://api.dfx.swiss'"
+      ],
+      "span": 1,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/wallet-ui/run-sale.mjs",
+      "anchor": [
+        ".registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon' })"
+      ],
+      "span": 1,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/wallet-ui/run-sale.mjs",
+      "anchor": [
+        "async function readActiveIban (session) {",
+        "let response",
+        "try {",
+        "response = await fetch(`${PRODUCTION_API}/v1/bankAccount`, {"
+      ],
+      "span": 4,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/wallet-ui/run-sale.mjs",
+      "anchor": [
+        "function purchaseMode (options = state.options) {",
+        "return options?.buy === true"
+      ],
+      "span": 2,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/wallet-ui/run-sale.mjs",
+      "anchor": [
+        "function rehearsalMode (options = state.options) {",
+        "return options?.rehearse === true"
+      ],
+      "span": 2,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    }
+  ],
+  "entries": [
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "WDK starter wallet",
+      "status": "fake — patched starter, not the released wallet",
+      "statusKind": "fake",
+      "mechanism": "[ref 0] points Ethereum at @tetherto/wdk-wallet-evm instead of @tetherto/wdk-wallet-evm-7702-gasless. [ref 1] removes the Ethereum bundler and paymaster URLs. [ref 2] adds Sell. [ref 3] opens the sell page in a WebView and does not inject a provider. [ref 4] shows an Ethereum token fee in ETH and does not add it to the token total. [ref 5] adds the confirm test id on the send review button. [ref 6] adds Sell ETH.",
+      "insteadOf": "the unmodified released WDK starter wallet, with Ethereum on the gasless package",
+      "doesNotProve": "A green run does not prove the sale in an unpatched or released wallet.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "ethereum: {",
+            "-      package: '@tetherto/wdk-wallet-evm-7702-gasless'",
+            "+      package: '@tetherto/wdk-wallet-evm'"
+          ],
+          "span": 3,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "provider: process.env.EXPO_PUBLIC_EVM_ETHEREUM_PROVIDER,",
+            "-      bundlerUrl: process.env.EXPO_PUBLIC_EVM_ETHEREUM_BUNDLER_URL,",
+            "-      paymasterUrl: process.env.EXPO_PUBLIC_EVM_ETHEREUM_PAYMASTER_URL,"
+          ],
+          "span": 3,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+            testID=\"sell-entry\"",
+            "+            icon={<Banknote size={moderateScale(20)} color={theme.colors.textPrimary} />}",
+            "+            label=\"Sell\"",
+            "+            onPress={() => router.push('/sell')}"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+          <WebView",
+            "+            source={{ uri: sellUrl }}",
+            "+            style={{ flex: 1 }}",
+            "+          />"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+ * Ethereum is a plain account: a token send's quoted fee is wei, shown in",
+            "+ * ETH, and is not added to the token total. A native ETH send's fee is in",
+            "+ * ETH and is part of the total. Bitcoin shows its quoted network fee in",
+            "+ * BTC, since Bitcoin has no sponsorship at all."
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+        <Button testID=\"send-confirm\" label=\"Confirm\" onPress={onConfirm} loading={isSending} disabled={isQuoting || isSending} />"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+            testID=\"sell-eth-entry\"",
+            "+            icon={<Banknote size={moderateScale(20)} color={theme.colors.textPrimary} />}",
+            "+            label=\"Sell ETH\"",
+            "+            onPress={() => router.push('/sell?asset=ETH')}"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "The person tapping the wallet",
+      "status": "fake — Maestro taps the controls",
+      "statusKind": "fake",
+      "mechanism": "[ref 0] requires Maestro 2.10. [ref 1] starts maestro test against the booted simulator.",
+      "insteadOf": "a person tapping the wallet",
+      "doesNotProve": "A green run does not prove that a person can complete the sale without these scripted taps.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (!/^2\\.10\\.\\d+$/.test(maestroVersion)) throw new NotRunError(`not run: maestro 2.10 is required, found ${maestroVersion}`)"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const args = ['--udid', state.udid, 'test']",
+            "for (const [key, value] of Object.entries(env)) args.push('-e', `${key}=${value}`)",
+            "args.push('--debug-output', debugDir, '--test-output-dir', testOutputDir, file)",
+            "try {",
+            "mkdirSync(debugDir, { mode: 0o700 })",
+            "mkdirSync(testOutputDir, { mode: 0o700 })",
+            "const kind = basename(file)",
+            "const result = await runCapture('maestro', args, 'ignore', {"
+          ],
+          "span": 8,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "The phone",
+      "status": "fake — iOS simulator",
+      "statusKind": "fake",
+      "mechanism": "[ref 0] requires the booted simulator runtime com.apple.CoreSimulator.SimRuntime.iOS-26-5.",
+      "insteadOf": "a physical iPhone",
+      "doesNotProve": "A green run does not prove the sale on a physical device.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (runtime !== 'com.apple.CoreSimulator.SimRuntime.iOS-26-5') throw new NotRunError(`not run: the simulator runtime is ${runtime}; this run needs iOS 26.5`)"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "DFX API",
+      "status": "mixed — sandbox on the default target, the production API on production-polygon",
+      "statusKind": "mixed",
+      "mechanism": "The default target reads https://dev.api.dfx.swiss [ref 0] and binds the starter's DFX protocol to environment sandbox [ref 1]. --target production-polygon reads the production API [ref 2] and binds the runner protocol to environment production [ref 3].",
+      "insteadOf": "On the default target, the production DFX API at https://api.dfx.swiss. --target production-polygon uses that API and is not a stand-in.",
+      "doesNotProve": "A green default-target run does not prove that production recognizes the deposit or books the sale. A green --target production-polygon run does not prove the sandbox.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const API = 'https://dev.api.dfx.swiss'"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+      target: 'sandbox-sepolia',",
+            "+      walletKey: 'ethereum',",
+            "+      network: 'Sepolia',",
+            "+      environment: 'sandbox',"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const PRODUCTION_API = 'https://api.dfx.swiss'"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            ".registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon' })"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "Payout IBAN",
+      "status": "mixed — invented per run on the default target, the saved account on production-polygon",
+      "statusKind": "mixed",
+      "mechanism": "On the default target [ref 0] builds a Swiss IBAN. The BBAN starts with clearing 00000 and twelve random digits, and the two check digits are 98 minus the mod-97 remainder of the BBAN followed by 121700. --target production-polygon reads the account holder's active bank account [ref 1] and never invents an IBAN.",
+      "insteadOf": "On the default target, an IBAN of a bank account the seller holds. --target production-polygon uses that saved account and is not a stand-in.",
+      "doesNotProve": "A green default-target run does not prove that a bank would accept the invented number or pay the sale to an account the seller holds. A green --target production-polygon run does not prove a payout to an invented IBAN.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "function inventedIban () {",
+            "const bban = '00000' + Array.from({ length: 12 }, () => String(randomInt(10))).join('')",
+            "const remainder = [...`${bban}121700`].reduce((n, digit) => (n * 10 + Number(digit)) % 97, 0)",
+            "return `CH${String(98 - remainder).padStart(2, '0')}${bban}`",
+            "}"
+          ],
+          "span": 5,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "async function readActiveIban (session) {",
+            "let response",
+            "try {",
+            "response = await fetch(`${PRODUCTION_API}/v1/bankAccount`, {"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "Sale deposit address before wallet confirmation",
+      "status": "real — active DFX sell route and the wallet clipboard",
+      "statusKind": "real",
+      "mechanism": "[ref 0] reads the account's sell routes with an authenticated GET request. [ref 1] requires exactly one active route matching the blockchain and normalized deposit address, then checks the payout IBAN and EUR currency. The runner records that route's ID and deposit address before flow 2.",
+      "insteadOf": "The widget obtains real payment information. The runner checks the recipient independently against the existing route.",
+      "doesNotProve": "A successful address comparison does not prove that the wallet sent a transaction.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const response = await fetch(`${apiOrigin()}/v1/sell`, {",
+            "method: 'GET',",
+            "headers: { authorization: `Bearer ${session}`, accept: 'application/json' },"
+          ],
+          "span": 3,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const matches = routes.filter(route => route?.active === true && route.blockchain === blockchain &&",
+            "isAddress(route.deposit?.address) && getAddress(route.deposit.address) === clipboardAddress)",
+            "if (matches.length !== 1) throw new Error()",
+            "const [route] = matches",
+            "if (typeof route.iban !== 'string' || compact(route.iban).toUpperCase() !== compact(iban).toUpperCase() ||",
+            "(route.currency ?? route.fiat)?.name !== 'EUR' || (route.fiat != null && route.fiat.name !== 'EUR')) throw new Error()",
+            "const routeId = numberText(route.id)",
+            "if (typeof routeId !== 'string' || !/^[1-9]\\d*(?![\\s\\S])/.test(routeId)) throw new Error()",
+            "state.evidence.sellRouteId = routeId",
+            "state.evidence.apiDepositAddress = clipboardAddress"
+          ],
+          "span": 10,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "Bank payout of the sale",
+      "status": "not observed — the runner stops observing at PayoutInProgress or Completed",
+      "statusKind": "mixed",
+      "mechanism": "[ref 0] checks the booked payout and returns when the sale row is PayoutInProgress or Completed. The runner does not read a bank debit.",
+      "insteadOf": "a bank transfer of the fiat amount to the payout account",
+      "doesNotProve": "A green run does not prove that a bank paid the fiat amount.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (row.state === 'PayoutInProgress' || row.state === 'Completed') {",
+            "assertBookedPayout(row)",
+            "return { row, booked: true }",
+            "}"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "Bank transfer of the purchase",
+      "status": "real — the account holder pays the purchase by bank transfer by hand while the runner waits",
+      "statusKind": "real",
+      "mechanism": "[ref 0] saves the purchase's external ID in the account lock before starting the widget flow. After the widget passes the asset and network assertions in [ref 2] and the exact EUR payment amount assertion in [ref 3], [ref 4] announces the wait for the account holder's bank transfer. [ref 1] keeps the new purchase row whose externalTransactionId is the id of this run. The runner syncs the private pass record and publishes it before clearing the pending purchase from the lock [ref 5]. Failures while the purchase is pending report that state and retain the account lock.",
+      "insteadOf": "the wallet user's own bank transfer",
+      "doesNotProve": "A green run does not prove that the purchase works with another bank, amount or transfer type than the one the account holder used.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "send.beginPurchase(externalId, state.accountLock)",
+            "state.purchasePending = true",
+            "state.flow1Started = true",
+            "const flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {",
+            "BUY_CENTS: String(options.fiatCents),",
+            "BUY_EXT: externalId,"
+          ],
+          "span": 6,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "const ours = fresh.filter(row => row.externalTransactionId === externalId)"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/flow/buy-1-widget.yaml",
+          "anchor": [
+            "- assertVisible: \"^EUR$\"",
+            "- assertVisible: \"^USDT$\"",
+            "- assertVisible: \"^Polygon$\""
+          ],
+          "span": 3,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/flow/buy-1-widget.yaml",
+          "anchor": [
+            "text: \"^${BUY_AMOUNT}$\"",
+            "rightOf: \"Amount in EUR\""
+          ],
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "process.stdout.write(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR` + '\\n')"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (passing) await file.sync()",
+            "} finally {",
+            "await file.close()",
+            "}",
+            "if (passing) linkSync(stage, path)",
+            "if (body.result === 'pass' && state.purchasePending) {",
+            "try {",
+            "send.finishPurchase(state.accountLock)"
+          ],
+          "span": 8,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "Evidence rehearsal",
+      "status": "replay — read-only checks after sending, against a recorded production transaction",
+      "statusKind": "mixed",
+      "mechanism": "The runner marks the record rehearsal [ref 0]. The protocol writer rejects a record that carries rehearsal or whose result is not pass [ref 1]. Balances in a rehearsal come from the archive RPC at block-1 and block. The runner installs signal handlers for rehearsal scans [ref 2] and removes private screenshot staging on interruption [ref 3].",
+      "insteadOf": "a run that sends",
+      "doesNotProve": "A rehearsal does not prove that the wallet can send or that DFX books a new transaction; it proves only that the checks after sending work on real transactions.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "rehearsal: true,",
+            "rehearsedTransaction: options.buy ? options.rehearseId : options.rehearseUserOp,"
+          ],
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/write-protocol.mjs",
+          "anchor": [
+            "function assertRehearsal (record) {",
+            "if (Object.hasOwn(record, 'rehearsal') || record.result !== 'pass') {",
+            "fail('rehearsal', 'record is a rehearsal or not a passing run')"
+          ],
+          "span": 3,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (options.send || options.rehearse) installSignalHandlers()",
+            "if (options.send) takeLock(simulatorLockPath())"
+          ],
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "async function discardScreenshotStaging () {",
+            "try { await stopEvidenceScans() } catch (error) { cleanupWarning(error) }",
+            "if (state.shotDir) {",
+            "try { rmSync(state.shotDir, { recursive: true, force: true }) } catch (error) { cleanupWarning(error) }"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    }
+  ]
+}
