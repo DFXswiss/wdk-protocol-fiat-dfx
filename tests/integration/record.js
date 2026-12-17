@@ -3,8 +3,23 @@
 
 import { mkdir, writeFile } from 'node:fs/promises'
 import { NoSuchElementError } from '@tetherto/wdk-wallet/protocols'
+import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import DfxProtocol from '../../index.js'
-import { accountFixture, ADDRESS_PLACEHOLDER, CONFIG, EXTERNAL_TRANSACTION_ID, PAIR, UID } from './helpers.js'
+import { readDfxText, readSigningSeed } from '../../e2e/dfx-live-io.mjs'
+import { ADDRESS_PLACEHOLDER, CONFIG, EXTERNAL_TRANSACTION_ID, PAIR, UID } from './helpers.js'
+
+const [flag, path, ...extra] = process.argv.slice(2)
+if (flag !== '--seed-file' || !path || path.startsWith('--') || extra.length !== 0) {
+  console.error('Usage: node tests/integration/record.js --seed-file <path>')
+  process.exit(2)
+}
+let seed
+try {
+  seed = await readSigningSeed(path)
+} catch (error) {
+  console.error(error.message)
+  process.exit(2)
+}
 
 // Run manually, never from Jest. Only allowlisted responses reach disk.
 const responses = {}
@@ -21,7 +36,7 @@ async function recordingFetch (url, init) {
     return new Response(catalog.raw, { status: catalog.status, headers: { 'Content-Type': 'application/json' } })
   }
   const response = await globalThis.fetch(url, { ...init, redirect: 'error' })
-  const raw = await response.clone().text()
+  const raw = await readDfxText(response.clone())
   const method = init.method ?? 'GET'
   const entry = { request: { method, path: target.pathname + target.search, body: init.body ?? null }, status: response.status, raw }
   if (target.pathname === '/v1/auth/signMessage') {
@@ -50,18 +65,24 @@ async function recordingFetch (url, init) {
   return response
 }
 
-await protocol.getSupportedCryptoAssets()
-await protocol.getSupportedFiatCurrencies()
-await protocol.getSupportedCountries()
-for (const method of ['quoteBuy', 'quoteSell']) {
-  for (const [field, amount] of [['fiatAmount', 10000n], ['cryptoAmount', 100000000n]]) {
-    recording = `${method}_${field}`
-    await protocol[method]({ ...PAIR, [field]: amount })
-  }
+let account
+try {
+  const wallet = new WalletManagerEvm(seed, { provider: 'http://127.0.0.1:1' })
+  account = await wallet.getAccount(0)
+} catch {
+  throw new Error('Could not derive the recording account from --seed-file')
 }
-const account = await accountFixture()
 try {
   accountAddress = await account.getAddress()
+  await protocol.getSupportedCryptoAssets()
+  await protocol.getSupportedFiatCurrencies()
+  await protocol.getSupportedCountries()
+  for (const method of ['quoteBuy', 'quoteSell']) {
+    for (const [field, amount] of [['fiatAmount', 10000n], ['cryptoAmount', 100000000n]]) {
+      recording = `${method}_${field}`
+      await protocol[method]({ ...PAIR, [field]: amount })
+    }
+  }
   const authenticated = new DfxProtocol(account, { ...CONFIG, timeout: 30000, fetch: recordingFetch })
   for (const [key, id, options] of [
     ['detail_uid', UID, undefined],

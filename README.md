@@ -153,8 +153,11 @@ the response amounts in display units: buy `amount / estimatedAmount`, sell
 `estimatedAmount / amount`. It is rounded once, half up to 18 significant digits,
 and returned as a string without an exponent. For example, buying 114.32 USDT for
 100 CHF gives `"0.874737578726382085"`. DFX's already rounded `rate` field is ignored.
-Nonpositive response amounts cause `ProviderError(INTERNAL_SERVER_ERROR)`.
-`isValid` is checked before inspecting amounts or calculating the rate.
+`isValid` is checked before inspecting amounts. For a valid quote, the fixed
+amount must match the request before the rate is calculated. A difference,
+including a zero fixed amount, raises `ProviderError(INTERNAL_SERVER_ERROR)`
+with the message `DFX quote amount does not match the request`. A nonpositive
+amount on the variable side also raises `ProviderError(INTERNAL_SERVER_ERROR)`.
 
 `buy` and `sell` do not request a quote or check provider amount limits. They
 validate inputs, resolve the pair for the direction, authenticate freshly and
@@ -395,9 +398,9 @@ same fallback.
   The production catalog recorded on 2026-10-02 (`b5cafa1`) and
   again on 2026-10-29 returned `decimals: null` for Bitcoin/BTC, Lightning/BTC,
   Arkade/BTC and Firo/FIRO.
-- The live matrix uses a random seed per run, so its solana case fails in
-  about 6 % of runs until the DFX API checks the Solana format before the
-  Bitcoin format; this is a DFX API defect, not a module defect.
+- Matrix sign-in fails for Solana addresses that the DFX API classifies as
+  Bitcoin. The result depends on the Solana address derived from the supplied
+  seed. See [TESTING.md](TESTING.md#current-state--measured).
 - Ambiguous tickers without a network are rejected.
 - HTTP 429 and account-state failures provisionally map to `INTERNAL_SERVER_ERROR`.
 - A `recipient` or `refundAddress` differing from the account address is rejected.
@@ -473,14 +476,15 @@ To refresh the recording, explicitly run the following network-enabled command
 outside Jest:
 
 ```sh
-node tests/integration/record.js
+node tests/integration/record.js --seed-file /path/to/seed.txt
 ```
 
-Only the recording script contacts the live sandbox. It signs in through
-`POST /v1/auth` always with the same fixed test account from
-`tests/integration/helpers.js` (the first recording created that sandbox user).
-DFX records the address and IP. It stores no authentication token and replaces
-the challenge address with a placeholder.
+Only the recording script contacts the live sandbox. Supply the seed of an
+existing sandbox test account in a regular file owned by the current user, with
+mode `0600` or `0400` and no symlink. The recorder requires the file before
+making any request. Sign-in records the address and IP at DFX. The fixture
+excludes the authentication token and uses a placeholder for the challenge
+address.
 After recording, update the literal expectations in `tests/integration/module.test.js`
 and the complete catalogs in `tests/integration/fixtures/expected-catalog.json`
 using independently calculated values. Update this paragraph with the actual
@@ -489,8 +493,10 @@ setup. Expectations must never be derived from fixture responses during a test r
 
 `e2e/live-matrix.mjs` calls the live sandbox or production API for catalogs,
 quotes, authentication, widget URLs and transaction details. It sends no on-chain
-transaction. Sign-in uses `POST /v1/auth` and can create a DFX user. The 100%
-coverage gate is measured from the combined unit and local integration suites,
+transaction. Run it with `--seed-file /path/to/seed.txt` and use a seed for
+existing test accounts. The regular file must be owned by the current user,
+have mode `0600` or `0400`, and be free of symlinks at the file itself.
+The 100% coverage gate is measured from the combined unit and local integration suites,
 not from that script. `e2e/real-sell.mjs` and `e2e/real-buy.mjs` are real runs
 without a wallet user interface (hybrid). See [TESTING.md](https://github.com/DFXswiss/wdk-protocol-fiat-dfx/blob/develop/TESTING.md).
 

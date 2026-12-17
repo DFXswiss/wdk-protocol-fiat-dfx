@@ -278,8 +278,8 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       const overrides = {
         'GET /v1/asset': response([{ ...DUMMY_ASSETS[3], decimals: DUMMY_DECIMALS }])
       }
-      if (CASE_METHOD === 'quoteBuy') overrides['PUT /v1/buy/quote'] = response('{"isValid":true,"amount":100,"estimatedAmount":2,"rate":50,"fees":{"total":1.23}}')
-      if (CASE_METHOD === 'quoteSell') overrides['PUT /v1/sell/quote'] = response('{"isValid":true,"amount":2,"estimatedAmount":100,"rate":50,"feesTarget":{"total":1.23}}')
+      if (CASE_METHOD === 'quoteBuy') overrides['PUT /v1/buy/quote'] = response(`{"isValid":true,"amount":100,"estimatedAmount":${EXPECTED_AMOUNT},"fees":{"total":1.23}}`)
+      if (CASE_METHOD === 'quoteSell') overrides['PUT /v1/sell/quote'] = response(`{"isValid":true,"amount":${EXPECTED_AMOUNT},"estimatedAmount":100,"feesTarget":{"total":1.23}}`)
       const { protocol } = setup({ network: 'Bitcoin' }, overrides)
       const result = await protocol[CASE_METHOD]({ cryptoAsset: 'BTC', fiatCurrency: 'EUR', cryptoAmount: 125000000n })
 
@@ -287,7 +287,7 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
         const BODY = CASE_METHOD === 'quoteBuy'
           ? `{"currency":{"name":"EUR"},"asset":{"id":4},"specialCode":"","paymentMethod":"Bank","targetAmount":${EXPECTED_AMOUNT}}`
           : `{"currency":{"name":"EUR"},"asset":{"id":4},"specialCode":"","amount":${EXPECTED_AMOUNT}}`
-        expect(result).toEqual({ cryptoAmount: 2n * (10n ** BigInt(DUMMY_DECIMALS)), fiatAmount: 10000n, fee: 123n, rate: '50' })
+        expect(result).toEqual({ cryptoAmount: 125000000n, fiatAmount: 10000n, fee: 123n, rate: DUMMY_DECIMALS === 0 ? '0.0000008' : '0.8' })
         expectInteractions([...CATALOG_REQUESTS, httpRequest(CASE_METHOD === 'quoteBuy' ? '/v1/buy/quote' : '/v1/sell/quote', 'PUT', BODY)])
       } else {
         expect(result).toEqual(widget(CASE_METHOD, { asset: 'BTC', blockchain: 'Bitcoin', amount: EXPECTED_AMOUNT, crypto: true }))
@@ -593,26 +593,56 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
         : { cryptoAmount: 3000000n, fiatAmount: 700n, fee: 100n, rate: '2.33333333333333333' }
       const PAYMENT_FIELD = DIRECTION === 'buy' ? ',"paymentMethod":"Bank"' : ''
       const FIELD = DIRECTION === 'buy' ? 'amount' : 'targetAmount'
-      const result = await protocol[CASE_METHOD]({ cryptoAsset: 'USDt', fiatCurrency: 'chf', fiatAmount: 10000n, config: { network: 'TrOn' } })
+      const result = await protocol[CASE_METHOD]({ cryptoAsset: 'USDt', fiatCurrency: 'chf', fiatAmount: EXPECTED_RESULT.fiatAmount, config: { network: 'TrOn' } })
 
       expect(result).toEqual(EXPECTED_RESULT)
       expectInteractions([...CATALOG_REQUESTS,
-        httpRequest(`/v1/${DIRECTION}/quote`, 'PUT', `{"currency":{"name":"CHF"},"asset":{"id":3},"specialCode":""${PAYMENT_FIELD},"${FIELD}":100}`)])
+        httpRequest(`/v1/${DIRECTION}/quote`, 'PUT', `{"currency":{"name":"CHF"},"asset":{"id":3},"specialCode":""${PAYMENT_FIELD},"${FIELD}":${DIRECTION === 'buy' ? 100 : 7}}`)])
     })
 
     test.each([
       ['quoteBuy', 'buy', { fiatAmount: 10000n }, 'amount', '100', { cryptoAmount: 123456789012345678n, fiatAmount: 10000n, fee: 123n, rate: '810.000007290000072' }],
-      ['quoteBuy', 'buy', { cryptoAmount: 50000000000000000n }, 'targetAmount', '0.05', { cryptoAmount: 123456789012345678n, fiatAmount: 10000n, fee: 123n, rate: '810.000007290000072' }],
-      ['quoteSell', 'sell', { cryptoAmount: 50000000000000000n }, 'amount', '0.05', { cryptoAmount: 123456789012345678n, fiatAmount: 10000n, fee: 123n, rate: '810.000007290000072' }],
+      ['quoteBuy', 'buy', { cryptoAmount: 50000000000000000n }, 'targetAmount', '0.05', { cryptoAmount: 50000000000000000n, fiatAmount: 10000n, fee: 123n, rate: '2000' }],
+      ['quoteSell', 'sell', { cryptoAmount: 50000000000000000n }, 'amount', '0.05', { cryptoAmount: 50000000000000000n, fiatAmount: 10000n, fee: 123n, rate: '2000' }],
       ['quoteSell', 'sell', { fiatAmount: 10000 }, 'targetAmount', '100', { cryptoAmount: 123456789012345678n, fiatAmount: 10000n, fee: 123n, rate: '810.000007290000072' }]
     ].filter(([CASE_METHOD]) => CASE_METHOD === METHOD))('%s maps amount case %# with exact request and response units', async (CASE_METHOD, DIRECTION, AMOUNT, FIELD, AMOUNT_LITERAL, EXPECTED_RESULT) => {
-      const { protocol } = setup({ wallet: 'dummy-partner' })
+      const fixedCrypto = AMOUNT.cryptoAmount !== undefined
+      const quoteBody = DIRECTION === 'buy' ? DUMMY_BUY : DUMMY_SELL
+      const overrides = fixedCrypto ? { [`PUT /v1/${DIRECTION}/quote`]: response(quoteBody.replace('0.123456789012345678', '0.05')) } : {}
+      const { protocol } = setup({ wallet: 'dummy-partner' }, overrides)
       const PAYMENT_FIELD = DIRECTION === 'buy' ? ',"paymentMethod":"Bank"' : ''
       const result = await protocol[CASE_METHOD]({ cryptoAsset: 'ETH', fiatCurrency: 'EUR', ...AMOUNT })
 
       expect(result).toEqual(EXPECTED_RESULT)
       expectInteractions([...CATALOG_REQUESTS,
         httpRequest(`/v1/${DIRECTION}/quote`, 'PUT', `{"currency":{"name":"EUR"},"asset":{"id":1},"wallet":"dummy-partner","specialCode":""${PAYMENT_FIELD},"${FIELD}":${AMOUNT_LITERAL}}`)])
+    })
+
+    test.each([
+      ['quoteBuy', 'buy', 'amount', '100', { fiatAmount: 10001n }],
+      ['quoteBuy', 'buy', 'estimatedAmount', '0.050000000000000001', { cryptoAmount: 50000000000000000n }],
+      ['quoteSell', 'sell', 'amount', '0.050000000000000001', { cryptoAmount: 50000000000000000n }],
+      ['quoteSell', 'sell', 'estimatedAmount', '100', { fiatAmount: 10001n }],
+      ['quoteBuy', 'buy', 'amount', '0', { fiatAmount: 10000n }],
+      ['quoteSell', 'sell', 'amount', '0', { cryptoAmount: 50000000000000000n }],
+      ['quoteBuy', 'buy', 'amount', '-1', { fiatAmount: 10000n }],
+      ['quoteSell', 'sell', 'estimatedAmount', '-1', { fiatAmount: 10000n }],
+      ['quoteSell', 'sell', 'estimatedAmount', undefined, { fiatAmount: 10000n }],
+      ['quoteSell', 'sell', 'estimatedAmount', 'NaN', { fiatAmount: 10000n }],
+      ['quoteBuy', 'buy', 'amount', '1.001', { fiatAmount: 10000n }]
+    ].filter(([CASE_METHOD]) => CASE_METHOD === METHOD))('%s rejects a %s quote with an invalid fixed %s = %s', async (CASE_METHOD, DIRECTION, field, fixedValue, amount) => {
+      const body = {
+        isValid: true,
+        amount: DIRECTION === 'buy' ? '100' : '0.05',
+        estimatedAmount: DIRECTION === 'buy' ? '0.05' : '100',
+        fees: { total: '0' },
+        feesTarget: { total: '0' },
+        [field]: fixedValue
+      }
+      const { protocol } = setup({}, { [`PUT /v1/${DIRECTION}/quote`]: response(body) })
+
+      await failure(protocol[CASE_METHOD]({ cryptoAsset: 'ETH', fiatCurrency: 'EUR', ...amount }),
+        ProviderError, 'DFX quote amount does not match the request', 'INTERNAL_SERVER_ERROR')
     })
 
     test.each([
@@ -631,17 +661,17 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
         httpRequest(`/v1/${DIRECTION}/quote`, 'PUT', `{"currency":{"name":"EUR"},"asset":{"id":1},"specialCode":""${PAYMENT_FIELD},"${FIELD}":${AMOUNT_LITERAL}}`)])
     })
 
-    test.each([METHOD === 'quoteBuy' ? 'buy' : 'sell'].flatMap(DIRECTION => ['amount', 'estimatedAmount'].flatMap(FIELD =>
-      [0, -1].map(DUMMY_VALUE => [DIRECTION, FIELD, DUMMY_VALUE])
-    )))('rejects nonpositive %s response %s = %s', async (DIRECTION, FIELD, DUMMY_VALUE) => {
-      const { protocol } = setup({}, { [`PUT /v1/${DIRECTION}/quote`]: response({ isValid: true, amount: 1, estimatedAmount: 100, [FIELD]: DUMMY_VALUE }) })
-      await failure(protocol[DIRECTION === 'buy' ? 'quoteBuy' : 'quoteSell'](OPTIONS), ProviderError, 'DFX quote amounts must be positive', 'INTERNAL_SERVER_ERROR')
+    test.each([0, -1])('%s is rejected on the variable side of a quote', async DUMMY_VALUE => {
+      const DIRECTION = METHOD === 'quoteBuy' ? 'buy' : 'sell'
+      const body = DIRECTION === 'buy' ? { amount: 100, estimatedAmount: DUMMY_VALUE } : { amount: DUMMY_VALUE, estimatedAmount: 100 }
+      const { protocol } = setup({}, { [`PUT /v1/${DIRECTION}/quote`]: response({ isValid: true, ...body }) })
+      await failure(protocol[METHOD](OPTIONS), ProviderError, 'DFX quote amounts must be positive', 'INTERNAL_SERVER_ERROR')
       expectInteractions([...CATALOG_REQUESTS, DIRECTION === 'buy' ? BUY_QUOTE_REQUEST : SELL_QUOTE_REQUEST])
     })
 
     test.each([METHOD])('%s rejects absent fee totals', async CASE_METHOD => {
       const DIRECTION = CASE_METHOD === 'quoteBuy' ? 'buy' : 'sell'
-      const { protocol } = setup({}, { [`PUT /v1/${DIRECTION}/quote`]: response({ isValid: true, amount: 1, estimatedAmount: 1, rate: 1 }) })
+      const { protocol } = setup({}, { [`PUT /v1/${DIRECTION}/quote`]: response({ isValid: true, amount: DIRECTION === 'buy' ? 100 : 1, estimatedAmount: DIRECTION === 'buy' ? 1 : 100 }) })
       await failure(protocol[CASE_METHOD](OPTIONS), ProviderError, 'Invalid decimal in DFX response', 'INTERNAL_SERVER_ERROR')
       expectInteractions([...CATALOG_REQUESTS, CASE_METHOD === 'quoteBuy' ? BUY_QUOTE_REQUEST : SELL_QUOTE_REQUEST])
     })
@@ -1146,18 +1176,20 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
 
     test.each([undefined, 0, -1, 'not-a-rate'])('does not use the provider rate field %#', async DUMMY_RATE => {
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response({ isValid: true, amount: 3, estimatedAmount: 2, rate: DUMMY_RATE, fees: { total: 0 } }) })
-      const result = await protocol.quoteBuy(OPTIONS)
+      const result = await protocol.quoteBuy({ ...OPTIONS, fiatAmount: 300n })
 
       expect(result).toEqual({ cryptoAmount: 2000000000000000000n, fiatAmount: 300n, fee: 0n, rate: '1.5' })
-      expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
+      expectInteractions([...CATALOG_REQUESTS,
+        httpRequest('/v1/buy/quote', 'PUT', '{"currency":{"name":"EUR"},"asset":{"id":1},"specialCode":"","paymentMethod":"Bank","amount":3}')])
     })
 
     test('rounds an exact halfway quotient up at the eighteenth significant digit', async () => {
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response('{"isValid":true,"amount":123456789012345678.50,"estimatedAmount":1,"fees":{"total":0}}') })
-      const result = await protocol.quoteBuy(OPTIONS)
+      const result = await protocol.quoteBuy({ cryptoAsset: 'ETH', fiatCurrency: 'EUR', cryptoAmount: 10n ** 18n })
 
       expect(result).toEqual({ cryptoAmount: 1000000000000000000n, fiatAmount: 12345678901234567850n, fee: 0n, rate: '123456789012345679' })
-      expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
+      expectInteractions([...CATALOG_REQUESTS,
+        httpRequest('/v1/buy/quote', 'PUT', '{"currency":{"name":"EUR"},"asset":{"id":1},"specialCode":"","paymentMethod":"Bank","targetAmount":1}')])
     })
 
     test('per-quote network overrides the constructor without changing the account binding', async () => {
@@ -1212,7 +1244,7 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     })
 
     test.each([
-      ['estimatedAmount', '0.0000000000000000001'], ['amount', '1.001'], ['fees', { total: '-1' }]
+      ['estimatedAmount', '0.0000000000000000001'], ['fees', { total: '-1' }]
     ])('rejects fractional or negative smallest units in %s', async (FIELD, DUMMY_VALUE) => {
       const DUMMY_BODY = { isValid: true, amount: '100', estimatedAmount: '0.05', rate: '2000', fees: { total: '1' }, [FIELD]: DUMMY_VALUE }
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response(DUMMY_BODY) })
@@ -1220,26 +1252,26 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
     })
 
-    test.each([undefined, 'NaN', '01', true])('rejects malformed quote decimals %s', async DUMMY_AMOUNT => {
+    test.each([undefined, 'NaN', '01', true])('rejects missing or malformed fixed quote amounts %s', async DUMMY_AMOUNT => {
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response({ isValid: true, amount: DUMMY_AMOUNT, estimatedAmount: 1 }) })
-      await failure(protocol.quoteBuy(OPTIONS), ProviderError, 'Invalid decimal in DFX response', 'INTERNAL_SERVER_ERROR')
+      await failure(protocol.quoteBuy(OPTIONS), ProviderError, 'DFX quote amount does not match the request', 'INTERNAL_SERVER_ERROR')
       expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
     })
 
     test('accepts a 64-character quote decimal', async () => {
       const amount = '1.' + '0'.repeat(62)
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response({ isValid: true, amount, estimatedAmount: 1, fees: { total: 0 } }) })
-      expect(await protocol.quoteBuy(OPTIONS)).toMatchObject({ fiatAmount: 100n })
+      expect(await protocol.quoteBuy({ ...OPTIONS, fiatAmount: 100n })).toMatchObject({ fiatAmount: 100n })
     })
 
     test.each(['1.' + '0'.repeat(63), '1e41', '1e-41'])('rejects an oversized quote decimal %s with a provider error', async amount => {
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response({ isValid: true, amount, estimatedAmount: 1, fees: { total: 0 } }) })
-      await failure(protocol.quoteBuy(OPTIONS), ProviderError, 'Invalid decimal in DFX response', 'INTERNAL_SERVER_ERROR')
+      await failure(protocol.quoteBuy(OPTIONS), ProviderError, 'DFX quote amount does not match the request', 'INTERNAL_SERVER_ERROR')
     })
 
     test('accepts exponent 40 and keeps a numeric quote amount exact', async () => {
       const { protocol } = setup({}, { 'PUT /v1/buy/quote': response('{"isValid":true,"amount":1e40,"estimatedAmount":0.123456789012345678,"fees":{"total":0}}') })
-      expect(await protocol.quoteBuy(OPTIONS)).toMatchObject({ fiatAmount: 10n ** 42n, cryptoAmount: 123456789012345678n })
+      expect(await protocol.quoteBuy({ ...OPTIONS, fiatAmount: 10n ** 42n })).toMatchObject({ fiatAmount: 10n ** 42n, cryptoAmount: 123456789012345678n })
     })
 
     test('uses the HTTP fallback for a numeric 422 message', async () => {
@@ -1307,10 +1339,11 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
         'GET /v1/asset': response([{ ...DUMMY_ASSETS[0], decimals: 40 }]),
         'PUT /v1/sell/quote': response(`{"isValid":true,"amount":${DUMMY_AMOUNT},"estimatedAmount":1,"rate":7,"feesTarget":{"total":0}}`)
       })
-      const result = await protocol.quoteSell(OPTIONS)
+      const result = await protocol.quoteSell({ ...OPTIONS, fiatAmount: 100n })
 
       expect(result).toEqual({ cryptoAmount: EXPECTED_CRYPTO_AMOUNT, fiatAmount: 100n, fee: 0n, rate: EXPECTED_RESULT })
-      expectInteractions([...CATALOG_REQUESTS, SELL_QUOTE_REQUEST])
+      expectInteractions([...CATALOG_REQUESTS,
+        httpRequest('/v1/sell/quote', 'PUT', '{"currency":{"name":"EUR"},"asset":{"id":1},"specialCode":"","targetAmount":1}')])
     })
   })
 

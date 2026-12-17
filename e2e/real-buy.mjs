@@ -18,13 +18,15 @@ import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import { Contract, JsonRpcProvider, getAddress, id, parseUnits, zeroPadValue } from 'ethers'
 import { chromium } from 'playwright'
 import { numberText, parseNumbers } from '../src/json.js'
-import { acquireAccountLock, AccountLockError, extraLockPath } from './account-lock.mjs'
+import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
+import { isTransactionHash, readDfxJson, readDfxText } from './dfx-live-io.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('..', import.meta.url))
 const API = 'https://api.dfx.swiss'
 const USDC = getAddress('0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913')
 const TRANSFER = id('Transfer(address,address,uint256)')
+const purchase = trackSend()
 const secrets = []
 const state = { out: null, provider: null, wdk: null, retries: 0, explorerReloads: 0, lockHeld: false, lockDir: '', widgetOrigin: '', accountLock: null }
 class UsageError extends Error {}
@@ -184,8 +186,10 @@ async function screenshotExplorer (options, runId, hash) {
         state.explorerReloads++
         continue
       }
+      if (Date.now() >= deadline) break
       const filePath = resolve(options.screenshots, `${runId}-buy-${options.asset}-explorer.png`)
       await page.screenshot({ path: filePath })
+      if (Date.now() >= deadline) break
       const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex')
       const shot = { step: 'explorer', file: basename(filePath), sha256, hash }
       emit({ step: 'screenshot', name: shot.step, file: shot.file, sha256, hash })
@@ -221,7 +225,7 @@ async function createPrivate (path) {
 
 function releaseLocks (onError) {
   if (state.accountLock) {
-    try { state.accountLock(); state.accountLock = null } catch (error) { onError(error) }
+    try { purchase.release(state.accountLock); state.accountLock = null } catch (error) { onError(error) }
   }
   if (state.lockHeld) {
     try {
@@ -328,6 +332,7 @@ async function version (preflight = false) {
   try {
     response = await fetch(`${API}/version`, { redirect: 'error', signal: AbortSignal.timeout(20_000) })
   } catch (error) {
+    purchase.noteError(error)
     const message = `/version unreachable (${error.message})`
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new Error(message)
@@ -339,8 +344,9 @@ async function version (preflight = false) {
   }
   let body
   try {
-    body = await response.json()
+    body = await readDfxJson(response)
   } catch (error) {
+    purchase.noteError(error)
     const message = `/version returned no JSON (${error.message})`
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new Error(message)
@@ -416,10 +422,17 @@ async function backendDetail (session, externalId, deadline) {
   if (response.status === 401 || response.status === 403) return { expired: true }
   if (response.status === 404) return { missing: true }
   if (!response.ok) throw new Error(`Backend detail HTTP ${response.status}`)
-  const text = await response.text()
-  const data = JSON.parse(text)
+  const text = await readDfxText(response)
+  let data
+  let exact
+  try {
+    data = JSON.parse(text)
+    exact = parseNumbers(text)
+  } catch (error) {
+    purchase.noteError(error)
+    throw new Error('Backend detail was not JSON')
+  }
   if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('Invalid backend detail')
-  const exact = parseNumbers(text)
   data.inputAmount = numberText(exact.inputAmount)
   data.outputAmount = numberText(exact.outputAmount)
   if (Date.now() >= deadline) throw new Error('Purchase timed out')
@@ -541,6 +554,7 @@ async function main () {
     session = url.searchParams.get('session')
     if (session) secrets.push(session, encodeURIComponent(session))
     if (url.origin !== 'https://app.dfx.swiss' || url.pathname !== '/buy' || url.searchParams.get('external-transaction-id') !== externalId || !session || url.searchParams.get('asset-in') !== 'EUR' || url.searchParams.get('asset-out') !== options.asset || url.searchParams.get('blockchain') !== 'Base' || amountInUnits(url.searchParams.get('amount-in'), 2) !== fiatAmount) throw new Error('Buy URL failed validation')
+    purchase.beginPurchase(externalId)
     await urlFile.writeFile(result.buyUrl + '\n')
     await urlFile.sync()
   } finally { await urlFile.close() }
@@ -582,7 +596,7 @@ async function main () {
   }
   if (lastModule !== 'completed') throw new Error('Purchase timed out')
   if (expired) throw new Error('Original session expired before backend evidence could be verified')
-  if (!backend || backend.type !== 'Buy' || backend.state !== 'Completed' || backend.inputAsset !== 'EUR' || amountInUnits(backendAmounts.input, 2) !== fiatAmount || backend.outputAsset !== options.asset || backend.outputBlockchain !== 'Base' || backend.externalTransactionId !== externalId || typeof backend.uid !== 'string' || !backend.uid || typeof backend.outputTxId !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(backend.outputTxId)) throw new Error('Backend purchase evidence does not match')
+  if (!backend || backend.type !== 'Buy' || backend.state !== 'Completed' || backend.inputAsset !== 'EUR' || amountInUnits(backendAmounts.input, 2) !== fiatAmount || backend.outputAsset !== options.asset || backend.outputBlockchain !== 'Base' || backend.externalTransactionId !== externalId || typeof backend.uid !== 'string' || !backend.uid || !isTransactionHash(backend.outputTxId)) throw new Error('Backend purchase evidence does not match')
   const receipt = await state.provider.getTransactionReceipt(backend.outputTxId)
   if (!receipt || receipt.status !== 1 || receipt.hash.toLowerCase() !== backend.outputTxId.toLowerCase() || receipt.blockNumber <= block) throw new Error('Payout receipt missing, failed or predates baseline')
   if (receipt.logs.some(log => log.removed === true)) throw new Error('Payout receipt contains a removed log')
@@ -639,10 +653,12 @@ async function main () {
     }]
   }
   await writeRecord(options.record, record)
+  purchase.finishPurchase()
   emit({ step: 'verified', hash: backend.outputTxId, block: receipt.blockNumber, priorBalance: prior, afterBalance: after, amount, record: options.record })
 }
 
 try { await main() } catch (error) {
+  purchase.noteError(error)
   const code = error instanceof UsageError ? 2 : error instanceof NotRunError || error instanceof AccountLockError ? 3 : 1
   try { emit({ step: 'error', error: redact(error?.message ?? error), exitCode: code }) } catch { process.stdout.write(JSON.stringify({ step: 'error', error: 'Output failed', exitCode: code }) + '\n') }
   process.exitCode = code

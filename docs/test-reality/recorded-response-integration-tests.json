@@ -277,7 +277,7 @@
       "component": "Failed widget login",
       "status": "fake — the test fetch returns HTTP 401",
       "statusKind": "fake",
-      "mechanism": "[ref 0] returns HTTP 401 and { message: 'Widget login failed' } for the second POST /v1/auth. It also reads each auth response, cloning it when the response has clone, and records the status and parsed body. The recorded copy is not what the module receives only when the response is cloned, which is a response from the replay server. [ref 2] has no clone, and then the copy is the same object the module receives. [ref 1] returns that same status and body for the second POST /v1/auth when the case asks the login to fail. [ref 1] counts calls of /v1/auth, returns the 401 Widget login failed itself on the second /v1/auth call when fail is set, and forwards every other request to the replay server.",
+      "mechanism": "[ref 0] injects a native Response with HTTP 401 and the message 'Widget login failed' on the second POST /v1/auth. The test records the status and reads the body from a clone for both the injected response and the replay-server response. [ref 1] injects the same 401 in the failed-login case and forwards its other requests to the replay server. [ref 2] constructs the native Response.",
       "insteadOf": "an HTTP 401 from the DFX API for a rejected widget login",
       "doesNotProve": "A green run does not prove that the DFX API rejects a widget login with this body.",
       "refs": [
@@ -317,10 +317,10 @@
           }
         },
         {
-          "file": "tests/helpers.js",
+          "file": "tests/integration/module.test.js",
           "anchor": [
-            "export function response (data, status = 200) {",
-            "return { ok: status >= 200 && status < 300, status, async text () { return typeof data === 'string' ? data : JSON.stringify(data) } }"
+            "function response (data, status) {",
+            "return new Response(JSON.stringify(data), { status })"
           ],
           "span": 2,
           "style": {

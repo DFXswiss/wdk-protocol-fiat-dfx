@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Live matrix against the DFX sandbox by default. It sends no on-chain transaction.
-// POST /v1/auth creates DFX users; production requires DFX_ENV=production.
+// The seed must belong to existing test accounts. Production requires DFX_ENV=production.
 // Buy and sell assets come from the raw GET /v1/asset catalog for each network.
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -10,6 +10,7 @@ import { closeSync, constants, lstatSync, mkdirSync, openSync, readdirSync, read
 import { createRequire } from 'node:module'
 import { resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { parseArgs } from 'node:util'
 import WDK from '@tetherto/wdk'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
@@ -18,6 +19,7 @@ import WalletManagerSolana from '@tetherto/wdk-wallet-solana'
 import WalletManagerBtc from '@tetherto/wdk-wallet-btc'
 import WalletManagerSpark from '@tetherto/wdk-wallet-spark'
 import DfxProtocol from '@dfx.swiss/wdk-protocol-fiat-dfx'
+import { profileHasAddress, readDfxJson, readSigningSeed } from './dfx-live-io.mjs'
 
 const ENV = process.env.DFX_ENV === 'production' ? 'production' : 'sandbox'
 const API = ENV === 'production' ? 'https://api.dfx.swiss' : 'https://dev.api.dfx.swiss'
@@ -92,10 +94,11 @@ async function step (chain, name, fn) {
 async function userCheck (token, address) {
   const res = await fetch(`${API}/v2/user`, {
     headers: { Authorization: `Bearer ${token}` },
+    redirect: 'error',
     signal: AbortSignal.timeout(20_000)
   })
-  const body = await res.text()
-  return { status: res.status, addressInProfile: body.toLowerCase().includes(address.toLowerCase()) }
+  const addressInProfile = res.ok && profileHasAddress(await readDfxJson(res), address)
+  return { status: res.status, addressInProfile }
 }
 
 const PREFERRED_ASSETS = ['USDT', 'USDC', 'EURC', 'ZCHF', 'ETH', 'POL', 'SOL', 'TRX', 'BTC', 'BNB']
@@ -111,7 +114,7 @@ function git (args) {
 async function apiVersion () {
   const response = await fetch(`${API}/version`, { redirect: 'error', signal: AbortSignal.timeout(20_000) })
   if (!response.ok) throw new Error(`/version returned HTTP ${response.status}`)
-  const body = await response.json()
+  const body = await readDfxJson(response)
   const backend = body?.upstreams === undefined ? body : body.upstreams?.backend
   if ((body?.upstreams !== undefined && backend?.status !== 'up') ||
     typeof backend?.commit !== 'string' || !/^[0-9a-f]{40}$/i.test(backend.commit)) {
@@ -195,9 +198,21 @@ const CASES = [
   { chain: 'spark', Manager: WalletManagerSpark, cfg: { network: 'MAINNET' }, network: 'spark' }
 ]
 
-const only = process.argv[2]
-if (process.argv.length > 3 || (only !== undefined && !CASES.some(c => c.chain === only))) {
-  console.error(`Usage: node live-matrix.mjs [${CASES.map(c => c.chain).join('|')}]`)
+let cli
+try {
+  cli = parseArgs({ options: { 'seed-file': { type: 'string' } }, allowPositionals: true, tokens: true })
+  if (!cli.values['seed-file'] || cli.tokens.filter(token => token.kind === 'option').length !== 1 ||
+    cli.positionals.length > 1 || (cli.positionals.length === 1 && !CASES.some(c => c.chain === cli.positionals[0]))) throw new Error()
+} catch {
+  console.error(`Usage: node live-matrix.mjs --seed-file <path> [${CASES.map(c => c.chain).join('|')}]`)
+  process.exit(2)
+}
+const [only] = cli.positionals
+let seed
+try {
+  seed = await readSigningSeed(cli.values['seed-file'])
+} catch (error) {
+  console.error(error.message)
   process.exit(2)
 }
 assertModuleCopy()
@@ -207,7 +222,6 @@ const wdkWalletPath = createRequire(require.resolve('@tetherto/wdk')).resolve('@
 if (dfxWalletPath !== wdkWalletPath) {
   throw new Error(`Duplicate @tetherto/wdk-wallet copies: DFX resolves ${dfxWalletPath}; WDK resolves ${wdkWalletPath}. FiatProtocol class identity differs, so DFX registration would fail. Remove e2e/node_modules and reinstall from e2e/ with install-links=true (see .npmrc).`)
 }
-const seed = WDK.getRandomSeedPhrase()
 mkdirSync(OUT, { recursive: true })
 const startedAt = new Date().toISOString()
 const head = git(['rev-parse', 'HEAD'])
@@ -218,10 +232,9 @@ log(`start env=${ENV} head=${head} dirty=${dirty} apiVersion=${apiVersionStart} 
 
 let rawCatalog = []
 const catalogOk = await step('run', 'fetch raw catalog', async () => {
-  const response = await fetch(`${API}/v1/asset`, { signal: AbortSignal.timeout(20_000) })
-  const text = await response.text()
+  const response = await fetch(`${API}/v1/asset`, { redirect: 'error', signal: AbortSignal.timeout(20_000) })
   if (!response.ok) throw new Error(`HTTP ${response.status} from /v1/asset`)
-  const body = JSON.parse(text)
+  const body = await readDfxJson(response)
   if (!Array.isArray(body)) throw new Error('/v1/asset did not return an array')
   rawCatalog = body
   return `${body.length} rows`

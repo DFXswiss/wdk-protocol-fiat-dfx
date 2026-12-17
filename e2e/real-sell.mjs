@@ -24,6 +24,7 @@ import { chromium } from 'playwright'
 import { FAILED_STATES } from '../src/constants.js'
 import { numberText, parseNumbers } from '../src/json.js'
 import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
+import { isTransactionHash, profileHasAddress, readDfxJson, readDfxText } from './dfx-live-io.mjs'
 
 const require = createRequire(import.meta.url)
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -33,6 +34,7 @@ const DEFAULT_RPC = 'https://ethereum-sepolia-rpc.publicnode.com'
 const DEFAULT_BUNDLER = 'https://api.candide.dev/public/v3/11155111'
 const ENTRY_POINT = '0x0000000071727De22E5E9d8BAf0edAc6f37da032'
 const USER_OP_TOPIC = id('UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)')
+const BEFORE_EXECUTION_TOPIC = id('BeforeExecution()')
 const SAFE_GAS = parseUnits('0.004', 18)
 const CHAIN_ID = 11155111n
 const USDT = getAddress('0xaa8e23fb1079ea71e0a56f48a2aa51851d8433d0')
@@ -369,7 +371,10 @@ async function screenshotExplorer (tools, asset, number, step, hash) {
         state.explorerReloads++
         continue
       }
-      return await screenshot(page, tools, asset, number, step, false, hash, reloads, [hash])
+      if (Date.now() >= deadline) break
+      const shot = await screenshot(page, tools, asset, number, step, false, hash, reloads, [hash])
+      if (Date.now() >= deadline) break
+      return shot
     }
     throw new Error(`Explorer ${tools.explorer} did not show ${hash} and Success within 5 minutes`)
   } finally {
@@ -486,7 +491,7 @@ async function readVersion (preflight) {
   }
   let body
   try {
-    body = await response.json()
+    body = await readDfxJson(response)
   } catch {
     const message = 'https://dev.api.dfx.swiss/version returned no JSON'
     if (preflight) throw new NotRunError(`not run: ${message}`)
@@ -608,7 +613,7 @@ async function readSellAssetId (session, asset) {
       signal: AbortSignal.timeout(30_000)
     })
     if (!response.ok) throw new Error()
-    catalog = parseNumbers(await response.text())
+    catalog = parseNumbers(await readDfxText(response))
   } catch {
     throw new Error('DFX Sepolia asset catalog could not be read')
   }
@@ -703,7 +708,7 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
     }
     if (url.origin !== API || url.pathname !== '/v1/sell/paymentInfos' || response.request().method() !== 'PUT') return
     const task = (async () => {
-      const bodyText = await response.text()
+      const bodyText = await readDfxText(response)
       let body
       let exact
       try {
@@ -792,13 +797,14 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
     }
     // The widget PUTs paymentInfos more than once and may switch fiat, so the visible address has to stay still.
     const deadline = Date.now() + PAYMENT_TIMEOUT_MS
+    const beforePaymentDeadline = read => readBeforeDeadline(deadline, read, 'Payment Information deadline reached')
     let stableKey = null
     let stableSince = 0
     let facts = null
     let acceptedKey = null
     let rejected = null
     while (Date.now() <= deadline) {
-      await Promise.allSettled([...pending])
+      await beforePaymentDeadline(() => Promise.allSettled([...pending]))
       const matches = captures.filter(capture => paymentCandidate(capture, ext, iban, spec))
       const latest = matches[matches.length - 1]
       if (latest) {
@@ -812,8 +818,8 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
         }
         if (next) {
           rejected = null
-          const heading = await page.getByRole('heading', { name: 'Payment Information', exact: true }).isVisible().catch(() => false)
-          const text = await page.locator('body').innerText().catch(() => '')
+          const heading = await beforePaymentDeadline(() => page.getByRole('heading', { name: 'Payment Information', exact: true }).isVisible())
+          const text = await beforePaymentDeadline(() => page.locator('body').innerText({ timeout: Math.max(1, deadline - Date.now()) }))
           const visible = text.toLowerCase().includes(next.depositAddress.toLowerCase())
           const key = `${matches.length}:${next.id}:${next.depositAddress}:${next.currency}`
           if (heading && visible && key === stableKey && Date.now() - stableSince >= PAYMENT_QUIET_MS) {
@@ -831,14 +837,16 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
           }
         }
       }
-      await delay(250)
+      await delay(Math.min(250, Math.max(0, deadline - Date.now())))
     }
     if (!facts) throw rejected || new Error('No valid paymentInfos response with the deposit address visible')
-    if (tools.screenshots) tools.caseShots.push(await screenshot(page, tools, spec.asset, '02', 'payment-information', true, undefined, undefined, [facts.depositAddress]))
-    const text = await page.locator('body').innerText().catch(() => '')
-    await context.close()
+    if (tools.screenshots) {
+      tools.caseShots.push(await beforePaymentDeadline(() => screenshot(page, tools, spec.asset, '02', 'payment-information', true, undefined, undefined, [facts.depositAddress])))
+    }
+    const text = await beforePaymentDeadline(() => page.locator('body').innerText({ timeout: Math.max(1, deadline - Date.now()) }))
+    await beforePaymentDeadline(() => context.close())
     contextClosed = true
-    await Promise.allSettled([...pending])
+    await beforePaymentDeadline(() => Promise.allSettled([...pending]))
     if (captures.some(capture => capture.captureError != null)) {
       throw new Error('a paymentInfos response could not be read')
     }
@@ -860,7 +868,6 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
     if (facts.currency !== 'EUR') throw new Error('Confirmed paymentInfos currency is not EUR')
     return facts
   } finally {
-    await Promise.allSettled([...pending])
     if (!contextClosed) await context.close()
   }
 }
@@ -906,8 +913,8 @@ function addressOf (topic) {
   return getAddress(`0x${topic.slice(-40)}`)
 }
 
-function assertTransfer (receipt, account, depositAddress, amount) {
-  const logs = receipt.logs.filter(log => {
+function assertTransfer (operationLogs, account, depositAddress, amount) {
+  const logs = operationLogs.filter(log => {
     return getAddress(log.address) === USDT && log.topics[0]?.toLowerCase() === TRANSFER_TOPIC.toLowerCase()
   })
   if (logs.length !== 1) throw new Error(`Expected exactly one USDT Transfer log, found ${logs.length}`)
@@ -919,16 +926,24 @@ function assertTransfer (receipt, account, depositAddress, amount) {
   if (value !== amount) throw new Error(`USDT Transfer value is ${value}; expected ${amount}`)
 }
 
-async function assertChain (provider, hash, receipt, spec, account, depositAddress) {
-  if (receipt.status !== 1) throw new Error(`Receipt status is ${receipt.status}; expected 1`)
+async function bindEoaReceipt (provider, hash, receipt, account, nonceBefore) {
   if (getAddress(receipt.from) !== account) throw new Error('Receipt from is not the account')
-  const tx = await provider.getTransaction(hash)
-  if (!tx) throw new Error(`Transaction ${hash} was not returned by the RPC`)
-  if (getAddress(tx.from) !== account) throw new Error('Transaction from is not the account')
+  const tx = await readBeforeDeadline(Date.now() + RECEIPT_TIMEOUT_MS, () => provider.getTransaction(hash), 'Transaction read timed out')
+  if (!tx || !isTransactionHash(tx.hash) || tx.hash.toLowerCase() !== hash.toLowerCase()) {
+    throw new Error(`Transaction ${hash} was not returned by the RPC`)
+  }
+  if (getAddress(tx.from) !== account || tx.nonce !== nonceBefore) throw new Error('Transaction sender or nonce differs from the send')
+  state.send.finish(receipt.status)
+  if (receipt.status !== 1) throw new Error(`Receipt status is ${receipt.status}; expected 1`)
+  return tx
+}
+
+async function assertChain (provider, hash, receipt, spec, account, depositAddress, nonceBefore) {
+  const tx = await bindEoaReceipt(provider, hash, receipt, account, nonceBefore)
   if (spec.asset === 'USDT') {
     if (!tx.to || getAddress(tx.to) !== USDT) throw new Error('USDT transaction to is not the token contract')
     if (!receipt.to || getAddress(receipt.to) !== USDT) throw new Error('USDT receipt to is not the token contract')
-    assertTransfer(receipt, account, depositAddress, spec.amount)
+    assertTransfer(receipt.logs, account, depositAddress, spec.amount)
   } else {
     if (!tx.to || getAddress(tx.to) !== depositAddress) throw new Error('ETH transaction to is not the deposit address')
     if (tx.value !== spec.amount) throw new Error(`ETH value is ${tx.value}; expected ${spec.amount}`)
@@ -1004,10 +1019,17 @@ async function readTransactionList (session, deadline) {
   })
   if (Date.now() >= deadline) throw new Error('Transaction list deadline reached')
   if (!response.ok) throw new Error(`GET /v1/transaction HTTP ${response.status}`)
-  const text = await response.text()
-  const rows = JSON.parse(text)
+  const text = await readDfxText(response)
+  let rows
+  let exact
+  try {
+    rows = JSON.parse(text)
+    exact = parseNumbers(text)
+  } catch (error) {
+    state.send.noteError(error)
+    throw new Error('GET /v1/transaction did not return JSON')
+  }
   if (!Array.isArray(rows)) throw new Error('GET /v1/transaction did not return a list')
-  const exact = parseNumbers(text)
   // Keep the original record fields and the exact decimal text of each amount.
   for (const [index, row] of rows.entries()) {
     if (row && typeof row === 'object' && !Array.isArray(row)) {
@@ -1023,21 +1045,20 @@ async function findTransaction (session, hash) {
   const deadline = Date.now() + BACKEND_TIMEOUT_MS
   let lastError = null
   while (Date.now() < deadline) {
-    let hits
+    let rows
     try {
-      const body = await readTransactionList(session, deadline)
-      hits = body.filter(entry => String(entry?.inputTxId ?? '').toLowerCase() === hash.toLowerCase())
-      if (Date.now() >= deadline) break
-      if (hits.length <= 1) {
-        const found = hits[0]
-        if (found) return found
-        lastError = null
-      }
+      rows = await readTransactionList(session, deadline)
+      lastError = null
     } catch (error) {
       state.send.noteError(error)
       lastError = error
     }
-    if (hits && hits.length > 1) throw new Error(`GET /v1/transaction returned ${hits.length} rows for this inputTxId`)
+    if (rows) {
+      const hits = transactionHashMatches(rows, hash)
+      if (Date.now() >= deadline) break
+      if (hits.length > 1) throw new Error(`GET /v1/transaction returned ${hits.length} rows for this inputTxId`)
+      if (hits.length === 1) return hits[0]
+    }
     if (Date.now() + BACKEND_POLL_MS > deadline) break
     await delay(BACKEND_POLL_MS)
     if (lastError) recordRetry('findTransaction', lastError)
@@ -1046,7 +1067,15 @@ async function findTransaction (session, hash) {
   throw new Error('No transaction with this inputTxId within 10 minutes')
 }
 
+function transactionHashMatches (rows, hash) {
+  if (rows.some(row => row?.inputTxId != null && typeof row.inputTxId !== 'string')) {
+    throw new Error('Backend inputTxId is not a string')
+  }
+  return rows.filter(row => isTransactionHash(row?.inputTxId) && row.inputTxId.toLowerCase() === hash.toLowerCase())
+}
+
 function assertBackend (entry, spec, ext) {
+  if (entry.inputBlockchain !== 'Sepolia') throw new Error('Backend inputBlockchain is not Sepolia')
   if (entry.type !== 'Sell') throw new Error(`Backend type is ${entry.type}; expected Sell`)
   if (entry.inputAsset !== spec.asset) throw new Error(`Backend inputAsset is ${entry.inputAsset}; expected ${spec.asset}`)
   if (!amountIsSale(entry.inputAmount, spec.amount, spec.decimals)) {
@@ -1083,8 +1112,7 @@ function assertDetail (detail, spec, currency, label) {
   return { cryptoAsset: detail.cryptoAsset, fiatCurrency: detail.fiatCurrency, status: detail.status }
 }
 
-async function followTransaction (tools, session, hash, spec, ext, uid, currency, initialEntry) {
-  const deadline = Date.now() + tools.follow * 60_000
+async function followTransaction (tools, session, hash, spec, ext, uid, currency, initialEntry, deadline) {
   let previous = null
   let entry = initialEntry
   while (true) {
@@ -1095,7 +1123,7 @@ async function followTransaction (tools, session, hash, spec, ext, uid, currency
     if (FAILED_STATES.has(entry.state) || entry.state === 'ReturnPending') throw new Error(`Backend reached failed state ${entry.state}`)
     if (entry.state === 'PayoutInProgress' || entry.state === 'Completed') {
       assertSellPayout(entry)
-      return await assertBookedModuleStatus(tools, session, hash, spec, ext, currency, entry)
+      return await assertBookedModuleStatus(tools, session, hash, spec, ext, currency, entry, deadline)
     }
     if (Date.now() + 30_000 >= deadline) throw new Error('Follow timed out before payout')
     await delay(30_000)
@@ -1106,16 +1134,16 @@ async function followTransaction (tools, session, hash, spec, ext, uid, currency
   }
 }
 
-async function readFollowTransaction (session, hash, deadline = Date.now() + 20_000) {
+async function readFollowTransaction (session, hash, deadline) {
   const body = await readTransactionList(session, deadline)
-  const hits = body.filter(item => String(item?.inputTxId ?? '').toLowerCase() === hash.toLowerCase())
+  const hits = transactionHashMatches(body, hash)
   if (Date.now() >= deadline) throw new Error('Transaction list deadline reached')
   if (hits.length !== 1) throw new Error(`Follow found ${hits.length} rows for this inputTxId`)
   return hits[0]
 }
 
-async function refreshCompletedSale (session, hash, spec, ext, entry) {
-  const current = await readFollowTransaction(session, hash)
+async function refreshCompletedSale (session, hash, spec, ext, entry, deadline) {
+  const current = await readFollowTransaction(session, hash, deadline)
   const checked = assertBackend(current, spec, ext)
   if (entry.state !== 'PayoutInProgress' || checked.state !== 'Completed' || checked.uid !== entry.uid || checked.id !== entry.id) {
     throw new Error('Backend did not confirm the same sale advancing to Completed')
@@ -1124,18 +1152,21 @@ async function refreshCompletedSale (session, hash, spec, ext, entry) {
   return current
 }
 
-async function assertBookedModuleStatus (tools, session, hash, spec, ext, currency, entry) {
+async function assertBookedModuleStatus (tools, session, hash, spec, ext, currency, entry, deadline) {
+  const read = (id, options) => readBeforeDeadline(deadline,
+    () => tools.fiat.getTransactionDetail(id, options), 'Follow timed out reading the booked sale')
   const readStatuses = async () => [
-    assertDetail(await tools.fiat.getTransactionDetail(ext, { idType: 'externalTransactionId' }), spec, currency, 'externalTransactionId').status,
-    assertDetail(await tools.fiat.getTransactionDetail(entry.uid), spec, currency, 'uid').status
+    assertDetail(await read(ext, { idType: 'externalTransactionId' }), spec, currency, 'externalTransactionId').status,
+    assertDetail(await read(entry.uid), spec, currency, 'uid').status
   ]
   let statuses = await readStatuses()
   if (entry.state === 'PayoutInProgress' && statuses.includes('completed')) {
     if (statuses[0] === 'completed' && statuses[1] !== 'completed') throw new Error('Module status regressed between detail lookups')
-    entry = await refreshCompletedSale(session, hash, spec, ext, entry)
+    entry = await refreshCompletedSale(session, hash, spec, ext, entry, deadline)
     if (statuses.includes('in_progress')) statuses = await readStatuses()
   }
   const expected = entry.state === 'Completed' ? 'completed' : 'in_progress'
+  if (Date.now() >= deadline) throw new Error('Follow timed out verifying the booked sale')
   if (statuses.some(status => status !== expected)) throw new Error(`Module status does not match the backend sale state ${entry.state}`)
   return entry
 }
@@ -1256,15 +1287,20 @@ async function waitForUserOperation (account, hash) {
 
 function assertUserOperation (receipt, hash, safe) {
   if (receipt.status !== 1) throw new Error('Bundling transaction receipt status is not 1')
-  const matches = receipt.logs.filter(log => log.address.toLowerCase() === ENTRY_POINT.toLowerCase() &&
-    log.topics[0]?.toLowerCase() === USER_OP_TOPIC.toLowerCase() && log.topics[1]?.toLowerCase() === hash.toLowerCase())
+  const boundaries = receipt.logs.filter(log => log.address.toLowerCase() === ENTRY_POINT.toLowerCase() &&
+    [USER_OP_TOPIC, BEFORE_EXECUTION_TOPIC].includes(log.topics[0]?.toLowerCase()))
+  const matches = boundaries.filter(log => log.topics[0]?.toLowerCase() === USER_OP_TOPIC &&
+    log.topics[1]?.toLowerCase() === hash.toLowerCase())
   if (matches.length !== 1 || matches[0].topics[2]?.toLowerCase() !== zeroPadValue(safe, 32).toLowerCase()) {
     throw new Error('Expected exactly one UserOperationEvent for the hash and Safe')
   }
   const [, success, gasCost] = AbiCoder.defaultAbiCoder().decode(['uint256', 'bool', 'uint256', 'uint256'], matches[0].data)
   state.send.finish(receipt.status)
   if (success !== true) throw new Error('UserOperationEvent success is false')
-  return gasCost
+  const end = matches[0].index
+  const start = boundaries.reduce((latest, log) => log.index < end ? Math.max(latest, log.index) : latest, -1)
+  const logs = receipt.logs.filter(log => log.index > start && log.index < end)
+  return { gasCost, logs }
 }
 
 async function assetBalance (provider, usdt, spec, address, blockTag) {
@@ -1276,15 +1312,16 @@ async function fundSafe (eoa, safe, cases, provider, usdt, evidence, tools) {
   const tokenAmount = cases.reduce((sum, spec) => sum + (spec.asset === 'USDT' ? spec.amount : 0n), 0n)
   const ethAmount = cases.reduce((sum, spec) => sum + (spec.asset === 'ETH' ? spec.amount : 0n), SAFE_GAS)
   let fundingBlock
+  const sender = getAddress(await eoa.getAddress())
   for (const spec of [{ asset: 'USDT', amount: tokenAmount }, { asset: 'ETH', amount: ethAmount }]) {
     if (spec.amount === 0n) continue
     state.asset = spec.asset
+    const nonceBefore = await provider.getTransactionCount(sender, 'pending')
     const hash = await sendOnce(eoa, spec, safe)
     emit({ step: 'funding-send', asset: spec.asset, ok: true, hash })
     const receipt = await waitForReceipt(provider, hash)
-    state.send.finish(receipt.status)
+    await bindEoaReceipt(provider, hash, receipt, sender, nonceBefore)
     state.receiptBlock = Math.max(state.receiptBlock, receipt.blockNumber)
-    if (receipt.status !== 1) throw new Error(`Funding receipt ${hash} status is not 1`)
     fundingBlock = receipt.blockNumber
     const to = getAddress(safe)
     const balanceBefore = await assetBalance(provider, usdt, spec, safe, receipt.blockNumber - 1)
@@ -1341,7 +1378,9 @@ async function prepareCase (spec, tools, evidence) {
       fiatCurrency: 'EUR',
       cryptoAmount: spec.amount
     })
-    if (quote.cryptoAmount !== spec.amount || quote.fiatAmount <= 0n) throw new Error('DFX sell quote does not match the selected amount')
+    if (quote.cryptoAmount !== spec.amount || typeof quote.fiatAmount !== 'bigint' || quote.fiatAmount <= 0n) {
+      throw new Error('DFX sell quote does not match the selected amount')
+    }
     emit({ step, asset: spec.asset, ok: true, ...quoteFields(quote) })
 
     step = 'sellUrl'
@@ -1365,8 +1404,9 @@ async function prepareCase (spec, tools, evidence) {
     if (tools.kind === 'smart') {
       step = 'user'
       const response = await fetch(`${API}/v2/user`, { headers: { authorization: `Bearer ${session}` }, redirect: 'error', signal: AbortSignal.timeout(20_000) })
-      const body = await response.text()
-      if (response.status !== 200 || !body.toLowerCase().includes(tools.accountAddress.toLowerCase())) throw new Error('Session user does not contain the Safe address or did not return HTTP 200')
+      if (response.status !== 200 || !profileHasAddress(await readDfxJson(response), tools.accountAddress)) {
+        throw new Error('Session user does not contain the Safe address or did not return HTTP 200')
+      }
       emit({ step, asset: spec.asset, ok: true, status: response.status })
     }
 
@@ -1410,6 +1450,7 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
     })
 
     step = 'send'
+    const nonceBefore = tools.kind === 'smart' ? undefined : await tools.provider.getTransactionCount(tools.accountAddress, 'pending')
     const sentHash = await sendOnce(tools.account, spec, payment.depositAddress)
     emit({ step, asset: spec.asset, ok: true, hash: sentHash })
 
@@ -1418,23 +1459,24 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
     let userReceipt
     if (tools.kind === 'smart') {
       userReceipt = await waitForUserOperation(tools.account, sentHash)
-      if (!/^0x[0-9a-fA-F]{64}$/.test(userReceipt.receipt?.transactionHash || '')) throw new Error('Bundler receipt has no transaction hash')
-      hash = userReceipt.receipt.transactionHash
+      const transactionHash = userReceipt.receipt?.transactionHash
+      if (!isTransactionHash(transactionHash)) throw new Error('Bundler receipt has no transaction hash')
+      hash = transactionHash
       state.send.noteHash(hash)
       if (userReceipt.logs?.some(log => log.removed === true) || userReceipt.receipt.logs?.some(log => log.removed === true)) {
         throw new Error('Bundler receipt contains a removed log')
       }
     }
     const receipt = await waitForReceipt(tools.provider, hash)
-    if (tools.kind !== 'smart') state.send.finish(receipt.status)
     state.receiptBlock = Math.max(state.receiptBlock, receipt.blockNumber)
     let gasCost
     if (tools.kind === 'smart') {
-      gasCost = assertUserOperation(receipt, sentHash, tools.accountAddress)
+      const operation = assertUserOperation(receipt, sentHash, tools.accountAddress)
+      gasCost = operation.gasCost
       if (userReceipt.success !== true) throw new Error('Bundler receipt reports a failed user operation')
-      if (spec.asset === 'USDT') assertTransfer(receipt, tools.accountAddress, payment.depositAddress, spec.amount)
+      if (spec.asset === 'USDT') assertTransfer(operation.logs, tools.accountAddress, payment.depositAddress, spec.amount)
     } else {
-      gasCost = (await assertChain(tools.provider, hash, receipt, spec, tools.accountAddress, payment.depositAddress)).gasCost
+      gasCost = (await assertChain(tools.provider, hash, receipt, spec, tools.accountAddress, payment.depositAddress, nonceBefore)).gasCost
     }
     const depositPrevious = await assetBalance(tools.provider, tools.usdt, spec, payment.depositAddress, receipt.blockNumber - 1)
     const depositCurrent = await assetBalance(tools.provider, tools.usdt, spec, payment.depositAddress, receipt.blockNumber)
@@ -1497,12 +1539,15 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
     const uidDetail = assertDetail(byUid, spec, payment.currency, 'uid')
     emit({ step, asset: spec.asset, ok: true, externalTransactionId: externalDetail, uid: uidDetail })
     step = 'follow'
-    let finalEntry = await followTransaction(tools, session, hash, spec, ext, trimmed.uid, payment.currency, found)
+    const followDeadline = Date.now() + tools.follow * 60_000
+    let finalEntry = await followTransaction(tools, session, hash, spec, ext, trimmed.uid, payment.currency, found, followDeadline)
     step = 'booking'
+    const beforeBookingDeadline = read => readBeforeDeadline(followDeadline, read, 'Follow timed out verifying the booking page')
     const context = await tools.browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } })
     try {
-      const page = await context.newPage()
-      await page.goto(`${APP}/tx/${encodeURIComponent(trimmed.uid)}?session=${encodeURIComponent(session)}&lang=en`)
+      const page = await beforeBookingDeadline(() => context.newPage())
+      await beforeBookingDeadline(() => page.goto(`${APP}/tx/${encodeURIComponent(trimmed.uid)}?session=${encodeURIComponent(session)}&lang=en`,
+        { timeout: Math.max(1, followDeadline - Date.now()) }))
       const inputTx = (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
       const waitForState = async () => {
         try {
@@ -1516,24 +1561,26 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
             }
             return matches('ID', id) && matches('Type', 'Sell') && matches('Input TX', inputTx, true) &&
               states.find(state => matches('State', state))
-          }, { id: String(trimmed.id), inputTx, states: finalEntry.state === 'Completed' ? ['Completed'] : ['Payout in progress', 'Completed'] }, { timeout: 60_000 })
-          return await handle.jsonValue()
+          }, { id: String(trimmed.id), inputTx, states: finalEntry.state === 'Completed' ? ['Completed'] : ['Payout in progress', 'Completed'] },
+          { timeout: Math.min(60_000, Math.max(1, followDeadline - Date.now())) })
+          return await beforeBookingDeadline(() => handle.jsonValue())
         } catch (error) {
+          state.send.noteError(error)
           if (error.name !== 'TimeoutError') throw error
-          throw new Error('Booking page did not show id, hash and state within 60 seconds')
+          throw new Error('Booking page did not show id, hash and state before its deadline')
         }
       }
       let shown = await waitForState()
       while (true) {
         if (shown === 'Completed' && finalEntry.state === 'PayoutInProgress') {
-          finalEntry = await refreshCompletedSale(session, hash, spec, ext, finalEntry)
-          await assertBookedModuleStatus(tools, session, hash, spec, ext, payment.currency, finalEntry)
+          finalEntry = await refreshCompletedSale(session, hash, spec, ext, finalEntry, followDeadline)
+          finalEntry = await assertBookedModuleStatus(tools, session, hash, spec, ext, payment.currency, finalEntry, followDeadline)
         }
         let current = shown
-        const shot = await screenshot(page, tools, spec.asset, '04', 'booking', true, hash, undefined, [String(trimmed.id), 'Sell', shown, inputTx], async () => {
+        const shot = await beforeBookingDeadline(() => screenshot(page, tools, spec.asset, '04', 'booking', true, hash, undefined, [String(trimmed.id), 'Sell', shown, inputTx], async () => {
           current = await waitForState()
           return current === shown
-        })
+        }))
         if (current === shown) {
           tools.caseShots.push(shot)
           break

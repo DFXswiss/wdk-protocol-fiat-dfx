@@ -6,14 +6,14 @@ import {
   closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs'
-import { homedir, hostname } from 'node:os'
+import { hostname, userInfo } from 'node:os'
 import { basename, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 export class AccountLockError extends Error {}
 
 export function lockDirectory () {
-  const parent = join(homedir(), '.wdk-protocol-fiat-dfx')
+  const parent = join(userInfo().homedir, '.wdk-protocol-fiat-dfx')
   const root = join(parent, 'locks')
   for (const dir of [parent, root]) {
     try {
@@ -47,15 +47,18 @@ function removalCommand (chainId, address, owner) {
 
 export function trackSend () {
   let pending = false
+  let pendingPurchase
   const hashes = new Set()
   const noteHash = hash => {
     if (typeof hash === 'string' && /^0x[0-9a-f]{64}$/i.test(hash)) hashes.add(hash.toLowerCase())
   }
   return {
     begin () { pending = true },
+    beginPurchase (externalId) { pendingPurchase = externalId },
+    finishPurchase () { pendingPurchase = undefined },
     noteHash,
     noteError (error) {
-      if (!pending) return
+      if (!pending && pendingPurchase === undefined) return
       const causes = new Set([error])
       for (const cause of causes) {
         if (!cause || typeof cause !== 'object') continue
@@ -72,7 +75,7 @@ export function trackSend () {
     finish (status) {
       if (status === 0 || status === 1 || status === 0n || status === 1n) pending = false
     },
-    release (lock) { lock?.(pending ? hashes : undefined) }
+    release (lock) { lock?.(pending || pendingPurchase !== undefined ? hashes : undefined, pendingPurchase) }
   }
 }
 
@@ -187,7 +190,12 @@ export async function acquireAccountLock ({ chainId, account, script }) {
     }
     if (!publishOwner(root, lockPath, owner)) throw heldLockError(lockPath, chainId, address)
 
-    return pendingHashes => {
+    return (pendingHashes, pendingPurchase) => {
+      if (pendingPurchase !== undefined) {
+        console.error(`Account lock ${JSON.stringify(lockPath)} retained because the purchase may still be pending. External transaction ID: ${pendingPurchase}.`)
+        console.error(`After confirming the run has stopped and the purchase is resolved, run ${removalCommand(chainId, address, owner)} from the repository root.`)
+        return
+      }
       if (pendingHashes !== undefined) {
         console.error(`Account lock ${JSON.stringify(lockPath)} retained because a send may still be pending. Known transaction or user-operation hashes: ${[...pendingHashes].join(', ') || 'none'}.`)
         console.error(`After confirming the run has stopped and no transaction or user operation is pending, run ${removalCommand(chainId, address, owner)} from the repository root.`)

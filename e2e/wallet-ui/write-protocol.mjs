@@ -13,8 +13,9 @@ import {
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { Interface, getAddress, parseUnits } from 'ethers'
+import { Interface, getAddress, id, parseUnits } from 'ethers'
 import { numberText, parseNumbers } from '../../src/json.js'
+import { readDfxJson } from '../dfx-live-io.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const VERSION_URL = 'https://api.dfx.swiss/version'
@@ -24,6 +25,7 @@ const USDT = '0xc2132D05D31c914a87C6611C10748AEb04B58e8F'
 const USDT_BALANCE = new Interface(['function balanceOf(address) view returns (uint256)'])
 const ENTRY_POINT = '0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108'
 const USER_OP_EVENT_ABI = 'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)'
+const BEFORE_EXECUTION_TOPIC = id('BeforeExecution()')
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 const PNG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
 const HEX_SHA = /^[0-9a-fA-F]{7,64}$/
@@ -214,8 +216,8 @@ function recordedCommand (args, mode, amount) {
     ['--seed-file', '<seed file>'], ['--record', '<file>'], ['--screenshots', '<dir>'], ['--rpc', '<url>']
   ])
   const publicValues = new Map([
-    ['--target', /^production-polygon$/], ['--asset', /^usdt$/i], ['--udid', /^[a-f0-9-]{36}$/i],
-    ['--follow', /^\d+$/], ['--fiat-cents', /^\d+$/], ['--amount', /^\d+(?:\.\d+)?$/]
+    ['--target', /^production-polygon$/], ['--asset', /^usdt$/], ['--udid', /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i],
+    ['--follow', /^[1-9]\d*$/], ['--fiat-cents', /^[1-9]\d*$/], ['--amount', /^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/]
   ])
   const clean = []
   const seen = new Set()
@@ -228,10 +230,17 @@ function recordedCommand (args, mode, amount) {
       continue
     }
     const value = args[++i]
-    if (typeof value !== 'string' || /[\r\n]/.test(value)) fail('command', 'recorded argument is malformed')
-    if ((flag === '--fiat-cents' && (!/^\d+$/.test(value) || BigInt(value) !== amount)) ||
+    if (typeof value !== 'string' || !value || value.startsWith('--') || /[\r\n]/.test(value)) {
+      fail('command', 'recorded argument is malformed')
+    }
+    if (flag === '--follow' && Number(value) > 240) fail('command', '--follow must be from 1 to 240')
+    if ((flag === '--fiat-cents' && (!/^[1-9]\d*$/.test(value) || !Number.isSafeInteger(Number(value)) || BigInt(value) !== amount)) ||
         (flag === '--amount' && amountInUnits(value, 6) !== amount)) {
       fail('command', `${flag} differs from the verified amount`)
+    }
+    if (flag === '--rpc' && value !== privateValues.get(flag)) {
+      const protocol = URL.canParse(value) && new URL(value).protocol
+      if (protocol !== 'http:' && protocol !== 'https:') fail('command', '--rpc must use HTTP or HTTPS')
     }
     if (privateValues.has(flag)) clean.push(flag, privateValues.get(flag))
     else if (publicValues.get(flag)?.test(value)) clean.push(flag, value)
@@ -247,7 +256,7 @@ function recordedCommand (args, mode, amount) {
 }
 
 function assertBackendHash (value, hash, field) {
-  if (typeof value !== 'string' || value.toLowerCase() !== hash.toLowerCase()) {
+  if (typeof value !== 'string' || !TX_HASH.test(value) || value.toLowerCase() !== hash.toLowerCase()) {
     fail('backend', `${field} does not match the transaction hash`)
   }
 }
@@ -475,7 +484,8 @@ function assertSale (record) {
   if (backend.outputAsset !== 'EUR') fail('sale', 'outputAsset is not EUR')
   const moduleStatus = record.moduleStatus
   const expectedStatus = backend.state === 'Completed' ? 'completed' : 'in_progress'
-  if (!moduleStatus || typeof moduleStatus !== 'object' || Array.isArray(moduleStatus) || moduleStatus.status !== expectedStatus) {
+  if (!moduleStatus || typeof moduleStatus !== 'object' || Array.isArray(moduleStatus) || moduleStatus.status !== expectedStatus ||
+    moduleStatus.cryptoAsset !== 'USDT' || moduleStatus.fiatCurrency !== 'EUR') {
     fail('sale', 'module status does not match the sale')
   }
   const usdt = balanceRow(record, 'USDT', account, 'sale')
@@ -725,7 +735,7 @@ async function readBackendCommit () {
   if (!response.ok) fail('backend-version', `version returned HTTP ${response.status}`)
   let body
   try {
-    body = await response.json()
+    body = await readDfxJson(response)
   } catch {
     fail('backend-version', 'version returned no JSON')
   }
@@ -1016,7 +1026,7 @@ function assertSaleTransfer (receipt, sale) {
   const eventTopic = event.topicHash.toLowerCase()
   const userOpHash = sale.userOperationHash.toLowerCase()
   const entryPoint = getAddress(ENTRY_POINT)
-  const events = logs.filter(log => {
+  const boundaries = logs.filter(log => {
     if (!log || typeof log !== 'object') return false
     let address
     try {
@@ -1025,9 +1035,10 @@ function assertSaleTransfer (receipt, sale) {
       return false
     }
     const topic0 = typeof log.topics?.[0] === 'string' ? log.topics[0].toLowerCase() : ''
-    return address === entryPoint && topic0 === eventTopic
+    return address === entryPoint && (topic0 === eventTopic || topic0 === BEFORE_EXECUTION_TOPIC)
   })
-  const opLogs = events.filter(log => String(log.topics?.[1] ?? '').toLowerCase() === userOpHash)
+  const opLogs = boundaries.filter(log => log.topics[0].toLowerCase() === eventTopic &&
+    log.topics[1]?.toLowerCase() === userOpHash)
   if (opLogs.length !== 1) fail('chain', `found ${opLogs.length} UserOperationEvent logs for the user operation`)
   let decoded
   try {
@@ -1059,7 +1070,7 @@ function assertSaleTransfer (receipt, sale) {
   const end = hexQuantity(opLogs[0].logIndex)
   if (end === null) fail('chain', 'UserOperationEvent has no log index')
   let start = -1n
-  for (const log of events) {
+  for (const log of boundaries) {
     const index = hexQuantity(log.logIndex)
     if (index === null) fail('chain', 'UserOperationEvent has no log index')
     if (index < end && index > start) start = index

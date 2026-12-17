@@ -698,11 +698,21 @@ export default class DfxProtocol extends FiatProtocol {
       throw unexpected(message)
     }
     if (quote.isValid !== true) throw unexpected('Missing quote validity')
+    const mismatch = 'DFX quote amount does not match the request'
+    let fixedAmount
+    try {
+      fixedAmount = decimal(source ? quote.amount : quote.estimatedAmount)
+    } catch (cause) {
+      throw unexpected(mismatch, cause)
+    }
+    if (!fixedAmount.eq(amount)) throw unexpected(mismatch)
     const buy = direction === 'buy'
     const rate = divideAmounts(buy ? quote.amount : quote.estimatedAmount, buy ? quote.estimatedAmount : quote.amount)
+    const cryptoAmount = minorUnits(buy ? quote.estimatedAmount : quote.amount, assetDecimals(asset))
+    const fiatAmount = minorUnits(buy ? quote.amount : quote.estimatedAmount, fiatDecimals(currency))
     return {
-      cryptoAmount: minorUnits(buy ? quote.estimatedAmount : quote.amount, assetDecimals(asset)),
-      fiatAmount: minorUnits(buy ? quote.amount : quote.estimatedAmount, fiatDecimals(currency)),
+      cryptoAmount,
+      fiatAmount,
       fee: minorUnits(buy ? quote.fees?.total : quote.feesTarget?.total, fiatDecimals(currency)),
       rate
     }

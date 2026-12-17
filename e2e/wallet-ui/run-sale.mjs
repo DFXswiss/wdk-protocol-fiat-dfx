@@ -20,11 +20,12 @@ import { stripVTControlCharacters } from 'node:util'
 import DfxProtocol from '@dfx.swiss/wdk-protocol-fiat-dfx'
 import WDK from '@tetherto/wdk'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
-import { Contract, Interface, JsonRpcProvider, ZeroAddress, getAddress, parseUnits } from 'ethers'
+import { Contract, Interface, JsonRpcProvider, ZeroAddress, getAddress, id, isAddress, parseUnits } from 'ethers'
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../../src/constants.js'
 import { numberText, parseNumbers } from '../../src/json.js'
 import { acquireAccountLock, AccountLockError, simulatorLockPath, trackSend } from '../account-lock.mjs'
+import { isTransactionHash, readDfxJson, readDfxText } from '../dfx-live-io.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const flowDir = fileURLToPath(new URL('./flow', import.meta.url))
@@ -51,6 +52,7 @@ const PRODUCTION_USDT = getAddress('0xc2132D05D31c914a87C6611C10748AEb04B58e8F')
 // EntryPoint v0.8, the default of the Polygon account in @tetherto/wdk-wallet-evm-7702-gasless 1.0.0-beta.5.
 const ENTRY_POINT = getAddress('0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108')
 const USER_OP_EVENT_ABI = 'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)'
+const BEFORE_EXECUTION_TOPIC = id('BeforeExecution()')
 const USDT_AMOUNT = 1000000n
 const ETH_AMOUNT = 100000000000000n
 const ETH_FEE = parseUnits('0.0002', 18)
@@ -238,9 +240,11 @@ const state = {
   cleanupPromise: null,
   releasePromise: null,
   child: null,
+  maestroChildren: new Set(),
   interrupted: false,
   signalExitCode: null,
   signalPromise: null,
+  forceExitPromise: null,
   recordPromise: null,
   failedStep: undefined,
   screenshots: [],
@@ -331,8 +335,10 @@ function assertTrackedInputs (head) {
   }
 }
 
-function runCapture (command, args, stdinMode, env) {
+function runCapture (command, args, stdinMode, env, outDir) {
+  if (state.forceExitPromise) return Promise.reject(new CheckError('interrupted', 'interrupted during cleanup'))
   const stdin = stdinMode === 'empty' || Buffer.isBuffer(stdinMode) ? 'pipe' : 'ignore'
+  const detached = command === 'maestro'
   return new Promise((resolve, reject) => {
     let child
     let settled = false
@@ -342,14 +348,16 @@ function runCapture (command, args, stdinMode, env) {
       handler(value)
     }
     try {
-      const options = { stdio: [stdin, 'pipe', 'pipe'] }
+      const options = { stdio: [stdin, 'pipe', 'pipe'], detached }
       if (env) options.env = env
       child = spawn(command, args, options)
-      state.child = child
     } catch (error) {
       reject(error)
       return
     }
+    const subprocess = { child, detached, outDir }
+    state.child = subprocess
+    if (detached) state.maestroChildren.add(subprocess)
     if (stdinMode === 'empty') child.stdin.end()
     if (Buffer.isBuffer(stdinMode)) {
       child.stdin.on('error', error => finish(reject, error))
@@ -359,11 +367,11 @@ function runCapture (command, args, stdinMode, env) {
     child.stdout.on('data', chunk => out.push(chunk))
     child.stderr.on('data', () => {})
     child.on('error', error => {
-      if (state.child === child) state.child = null
       finish(reject, error)
     })
     child.on('close', code => {
-      if (state.child === child) state.child = null
+      if (detached) state.maestroChildren.delete(subprocess)
+      if (state.child === subprocess) state.child = null
       finish(resolve, {
         code,
         stdout: Buffer.concat(out).toString('utf8')
@@ -853,7 +861,8 @@ function installedBundleSha (udid) {
   if (container === '' || container.includes('\n')) throw new NotRunError('not run: app container path is not a single line')
   try {
     return sha256File(join(container, 'main.jsbundle'))
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     throw new NotRunError('not run: installed app has no readable main.jsbundle')
   }
 }
@@ -866,14 +875,16 @@ async function readVersion (preflight) {
   let response
   try {
     response = await fetch(`${apiOrigin()}/version`, { redirect: 'error', signal: AbortSignal.timeout(20_000) })
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     fail('version unreachable')
   }
   if (!response.ok) fail(`version returned HTTP ${response.status}`)
   let body
   try {
-    body = await response.json()
-  } catch {
+    body = await readDfxJson(response)
+  } catch (error) {
+    send.noteError(error)
     fail('version returned no JSON')
   }
   if (body?.upstreams !== undefined) {
@@ -974,7 +985,7 @@ async function readActiveIban (session) {
   if (!response.ok) throw new NotRunError(`not run: bank account list returned HTTP ${response.status}`)
   let body
   try {
-    body = await response.json()
+    body = await readDfxJson(response)
   } catch {
     throw new NotRunError('not run: bank account list was not JSON')
   }
@@ -1000,7 +1011,10 @@ async function productionQuoteAndIban (seed, rpc, amountBase) {
     const account = await wdk.getAccount('polygon', 0)
     const fiat = account.getFiatProtocol('dfx')
     try {
-      await fiat.quoteSell({ cryptoAsset: 'USDT', fiatCurrency: 'EUR', cryptoAmount: amountBase })
+      const quote = await fiat.quoteSell({ cryptoAsset: 'USDT', fiatCurrency: 'EUR', cryptoAmount: amountBase })
+      if (quote.cryptoAmount !== amountBase || typeof quote.fiatAmount !== 'bigint' || quote.fiatAmount <= 0n) {
+        throw new NotRunError('not run: sell quote did not match the amount or had no positive payout')
+      }
     } catch (error) {
       if (error instanceof NotRunError) throw error
       throw new NotRunError(`not run: sell quote is not valid (${redact(error?.message ?? error)})`)
@@ -1287,7 +1301,7 @@ async function preflight (options) {
   if (!assetResponse.ok) throw new NotRunError('not run: asset list unreachable')
   let assetList
   try {
-    assetList = await assetResponse.json()
+    assetList = await readDfxJson(assetResponse)
   } catch {
     throw new NotRunError('not run: asset list unreachable')
   }
@@ -1311,7 +1325,7 @@ function confirmationCount (stdout) {
 function failedStep (stdout) {
   const line = stripVTControlCharacters(stdout).split(/\r?\n/).find(line => /FAILED\s*$/.test(line))
   if (!line) return 'no failed step line in the Maestro output'
-  return redact(line.trim().replace(/CH(?:[\s\u00a0]*\d){19}/g, 'CH[REDACTED]')).slice(0, 200)
+  return redact(line.trim()).replace(/\b[A-Z]{2}[\s\u00a0\u202f]?\d{2}(?:[\s\u00a0\u202f]?[A-Z0-9]){11,30}\b/gi, '[REDACTED]').slice(0, 200)
 }
 
 function saleFlowShots () {
@@ -1377,25 +1391,34 @@ async function copyShots () {
 }
 
 function maestroSecretEnv (secrets) {
-  if (!secrets || Object.keys(secrets).length === 0) return undefined
+  const buy = purchaseMode()
+  if (!buy && !secrets) return undefined
   const childEnv = { ...process.env }
-  for (const [name, value] of Object.entries(secrets)) childEnv[`MAESTRO_${name}`] = value
+  if (buy) {
+    delete childEnv.IBAN_PATTERN
+    delete childEnv.MAESTRO_IBAN_PATTERN
+  }
+  for (const [name, value] of Object.entries(secrets ?? {})) childEnv[`MAESTRO_${name}`] = value
   return childEnv
 }
 
 async function runFlow (file, env, secrets) {
-  const debugDir = mkdtempSync(join(tmpdir(), 'wallet-ui-debug-'))
   const outDir = mkdtempSync(join(tmpdir(), 'wallet-ui-out-'))
   state.flowOutputs.push(outDir)
+  const debugDir = join(outDir, 'debug')
+  const testOutputDir = join(outDir, 'test-output')
   const childEnv = maestroSecretEnv(secrets)
   const args = ['--udid', state.udid, 'test']
   for (const [key, value] of Object.entries(env)) args.push('-e', `${key}=${value}`)
-  args.push('--debug-output', debugDir, '--test-output-dir', outDir, file)
+  args.push('--debug-output', debugDir, '--test-output-dir', testOutputDir, file)
   try {
-    const result = await runCapture('maestro', args, 'ignore', childEnv)
+    mkdirSync(debugDir, { mode: 0o700 })
+    mkdirSync(testOutputDir, { mode: 0o700 })
+    const result = await runCapture('maestro', args, 'ignore', childEnv, outDir)
     if (result.code !== 0) state.failedStep = failedStep(result.stdout)
+    const confirmations = confirmationCount(result.stdout)
     try {
-      for (const entry of readdirSync(outDir, { recursive: true, withFileTypes: true })) {
+      for (const entry of readdirSync(testOutputDir, { recursive: true, withFileTypes: true })) {
         const path = join(entry.parentPath, entry.name)
         if (entry.isFile() && entry.name.endsWith('.png') && path.includes('takeScreenshot')) registerShot(entry.name, path)
       }
@@ -1403,10 +1426,10 @@ async function runFlow (file, env, secrets) {
       if (error instanceof CheckError) throw error
       send.noteError(error)
       const unpaid = purchaseMode() ? 'nothing paid' : 'nothing sent'
-      const step = state.evidence.depositAddress && confirmationCount(result.stdout) === 1 ? undefined : state.failedStep
+      const step = state.evidence.depositAddress && confirmations === 1 ? undefined : state.failedStep
       throw new CheckError('screenshots', `screenshot could not be staged${state.evidence.depositAddress ? '' : `; ${unpaid}`}`, step)
     }
-    return { code: result.code, stdout: result.stdout }
+    return { code: result.code, confirmations }
   } finally {
     rmSync(debugDir, { recursive: true, force: true })
   }
@@ -1423,7 +1446,8 @@ function clearWalletState () {
       const result = await runFlow(join(flowDir, 'cleanup.yaml'), {})
       if (result.code !== 0) throw new Error('cleanup flow failed')
       state.evidence.walletStateCleared = true
-    } catch {
+    } catch (error) {
+      send.noteError(error)
       throw new CheckError('cleanup', 'wallet state could not be cleared')
     } finally {
       state.failedStep = previousStep
@@ -1444,7 +1468,9 @@ function clearClipboard () {
           state.evidence.clipboardCleared = true
           return
         }
-      } catch {}
+      } catch (error) {
+        send.noteError(error)
+      }
     }
     state.evidence.clipboardCleared = false
     const payment = state.options?.buy ? 'do not make any payment. ' : ''
@@ -1620,18 +1646,28 @@ function addressFromTopic (topic, failedCheck) {
   return getAddress(`0x${topic.slice(-40)}`)
 }
 
-async function checkChain (prelude, hash, depositAddress) {
-  const raw = await readReceipt(hash)
-  const status = quantity(raw.status, 'receipt-status')
-  send.finish(status)
-  if (status !== 1n) throw new CheckError('receipt-status', `status is ${status}`)
+async function bindEoaReceipt (raw, prelude, hash, nonceBefore) {
   let from
   try {
     from = getAddress(raw.from)
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('receipt-from', 'from is not an address')
   }
   if (from !== prelude.account) throw new CheckError('receipt-from', 'from is not the account')
+  const tx = await readTransaction(hash)
+  if (quantity(tx.nonce, 'receipt-nonce') !== nonceBefore) {
+    throw new CheckError('receipt-nonce', 'nonce does not match the pending nonce before confirmation')
+  }
+  const status = quantity(raw.status, 'receipt-status')
+  send.finish(status)
+  if (status !== 1n) throw new CheckError('receipt-status', `status is ${status}`)
+  return tx
+}
+
+async function checkChain (prelude, hash, depositAddress, nonceBefore) {
+  const raw = await readReceipt(hash)
+  await bindEoaReceipt(raw, prelude, hash, nonceBefore)
   let to
   try {
     to = raw.to ? getAddress(raw.to) : null
@@ -1716,19 +1752,21 @@ async function checkChain (prelude, hash, depositAddress) {
 
 function userOperationLogs (raw, userOpHash, eventTopic) {
   const logs = Array.isArray(raw.logs) ? raw.logs : []
-  const events = logs.filter(log => {
+  const boundaries = logs.filter(log => {
     try {
-      return getAddress(log.address) === ENTRY_POINT && String(log.topics?.[0] ?? '').toLowerCase() === eventTopic
+      const topic = log.topics?.[0]?.toLowerCase()
+      return getAddress(log.address) === ENTRY_POINT && (topic === eventTopic || topic === BEFORE_EXECUTION_TOPIC)
     } catch {
       return false
     }
   })
-  const matches = events.filter(log => String(log.topics?.[1] ?? '').toLowerCase() === userOpHash.toLowerCase())
+  const matches = boundaries.filter(log => log.topics[0].toLowerCase() === eventTopic &&
+    log.topics[1]?.toLowerCase() === userOpHash.toLowerCase())
   if (matches.length !== 1) throw new CheckError('userop-event', `found ${matches.length} UserOperationEvent logs`)
   const eventLog = matches[0]
   const end = quantity(eventLog.logIndex, 'userop-event')
   let start = -1n
-  for (const log of events) {
+  for (const log of boundaries) {
     const index = quantity(log.logIndex, 'userop-event')
     if (index < end && index > start) start = index
   }
@@ -1813,6 +1851,7 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
     // prelude.provider is the archive provider in a rehearsal, and the sale RPC otherwise.
     paymasterCode = await readAtBlock(block, () => prelude.provider.getCode(paymaster, block))
   } catch (error) {
+    send.noteError(error)
     if (error instanceof CheckError) throw error
     throw new CheckError('userop-event', 'paymaster code read failed')
   }
@@ -1852,13 +1891,16 @@ async function readTransaction (hash) {
     try {
       tx = await rpcResult(state.options.rpc, 'eth_getTransactionByHash', hash, deadline, 60_000)
     } catch (error) {
+      send.noteError(error)
       if (!isLagging(error) || Date.now() + 2_000 >= deadline) throw new CheckError('transfer-value', 'transaction read failed')
       await delay(2_000)
       state.rpcReadRetries++
       continue
     }
     if (tx) {
-      if (tx.hash?.toLowerCase() !== hash.toLowerCase()) throw new CheckError('transfer-value', 'transaction hash does not match')
+      if (!isTransactionHash(tx.hash) || tx.hash.toLowerCase() !== hash.toLowerCase()) {
+        throw new CheckError('transfer-value', 'transaction hash does not match')
+      }
       return tx
     }
     if (Date.now() + 2_000 >= deadline) throw new CheckError('transfer-value', 'transaction missing')
@@ -1875,6 +1917,7 @@ async function etherBalanceAt (prelude, address, blockNumber, failedCheck) {
     const value = await readAtBlock(blockNumber, read)
     return BigInt(value)
   } catch (error) {
+    send.noteError(error)
     if (error instanceof CheckError) throw error
     throw new CheckError(failedCheck, 'balance read failed')
   }
@@ -1887,23 +1930,15 @@ async function tokenBalanceAt (prelude, address, blockNumber, failedCheck) {
     const value = await readAtBlock(blockNumber, read)
     return BigInt(value)
   } catch (error) {
+    send.noteError(error)
     if (error instanceof CheckError) throw error
     throw new CheckError(failedCheck, 'balance read failed')
   }
 }
 
-async function checkEthChain (prelude, hash, depositAddress) {
+async function checkEthChain (prelude, hash, depositAddress, nonceBefore) {
   const raw = await readReceipt(hash)
-  const status = quantity(raw.status, 'receipt-status')
-  send.finish(status)
-  if (status !== 1n) throw new CheckError('receipt-status', `status is ${status}`)
-  let from
-  try {
-    from = getAddress(raw.from)
-  } catch {
-    throw new CheckError('receipt-from', 'from is not an address')
-  }
-  if (from !== prelude.account) throw new CheckError('receipt-from', 'from is not the account')
+  const tx = await bindEoaReceipt(raw, prelude, hash, nonceBefore)
   let to
   try {
     to = raw.to ? getAddress(raw.to) : null
@@ -1911,7 +1946,6 @@ async function checkEthChain (prelude, hash, depositAddress) {
     to = null
   }
   if (to !== depositAddress) throw new CheckError('receipt-to', 'to is not the deposit address')
-  const tx = await readTransaction(hash)
   const value = quantity(tx.value, 'transfer-value')
   if (value !== ETH_AMOUNT) throw new CheckError('transfer-value', 'value is not 100000000000000')
   // EIP-7708 writes one Transfer log from the system address for a native ETH
@@ -2064,16 +2098,18 @@ async function bindDepositAddress (session, iban, clipboardAddress) {
       signal: AbortSignal.timeout(30_000)
     })
     if (!response.ok) throw new Error()
-    const routes = parseNumbers(await response.text())
+    const routes = parseNumbers(await readDfxText(response))
     if (!Array.isArray(routes)) throw new Error()
     const matches = routes.filter(route => route?.active === true && route.blockchain === blockchain &&
-      typeof route.iban === 'string' && compact(route.iban).toUpperCase() === compact(iban).toUpperCase() &&
-      getAddress(route.deposit?.address) === clipboardAddress)
+      isAddress(route.deposit?.address) && getAddress(route.deposit.address) === clipboardAddress)
     if (matches.length !== 1) throw new Error()
-    const id = numberText(matches[0].id)
-    if (typeof id !== 'string' || !/^[1-9]\d*(?![\s\S])/.test(id)) throw new Error()
-    state.evidence.sellRouteId = id
-    state.evidence.apiDepositAddress = getAddress(matches[0].deposit.address)
+    const [route] = matches
+    if (typeof route.iban !== 'string' || compact(route.iban).toUpperCase() !== compact(iban).toUpperCase() ||
+      (route.currency ?? route.fiat)?.name !== 'EUR' || (route.fiat != null && route.fiat.name !== 'EUR')) throw new Error()
+    const routeId = numberText(route.id)
+    if (typeof routeId !== 'string' || !/^[1-9]\d*(?![\s\S])/.test(routeId)) throw new Error()
+    state.evidence.sellRouteId = routeId
+    state.evidence.apiDepositAddress = clipboardAddress
   } catch {
     throw new CheckError('deposit-binding', 'nothing sent')
   }
@@ -2094,7 +2130,8 @@ async function readTransactions (session, preflight = false, deadline = Date.now
       redirect: 'error',
       signal: AbortSignal.timeout(Math.min(remaining, 30_000))
     })
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
     fail('backend-read', 'transaction list unreachable')
   }
@@ -2102,8 +2139,9 @@ async function readTransactions (session, preflight = false, deadline = Date.now
   if (!response.ok) fail('backend-read', `transaction list returned HTTP ${response.status}`)
   let body
   try {
-    body = parseNumbers(await response.text())
-  } catch {
+    body = parseNumbers(await readDfxText(response))
+  } catch (error) {
+    send.noteError(error)
     if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
     fail('backend-read', 'transaction list was not JSON')
   }
@@ -2125,7 +2163,10 @@ async function readTransactions (session, preflight = false, deadline = Date.now
 // One pass of the sale follow: the row whose inputTxId is the transaction hash, its shape, and its state.
 // A booked row is returned. A failed state is red. Anything else is not booked and is not waited on here.
 function inspectSaleRows (rows, hash) {
-  const hits = rows.filter(row => String(row?.inputTxId ?? '').toLowerCase() === hash)
+  if (rows.some(row => row?.inputTxId != null && typeof row.inputTxId !== 'string')) {
+    throw new CheckError('backend-shape', 'inputTxId is not a string')
+  }
+  const hits = rows.filter(row => isTransactionHash(row?.inputTxId) && row.inputTxId.toLowerCase() === hash)
   if (hits.length > 1) throw new CheckError('backend-count', `found ${hits.length} records`)
   if (hits.length !== 1) return { row: null, booked: false }
   const row = hits[0]
@@ -2141,13 +2182,12 @@ function inspectSaleRows (rows, hash) {
   return { row, booked: false }
 }
 
-async function followBackend (session, hash, followMinutes) {
-  const deadline = Date.now() + followMinutes * 60_000
+async function followBackend (session, hash, deadline) {
   let last = null
   while (true) {
     const found = inspectSaleRows(await readTransactions(session, false, deadline), hash)
     if (found.row) last = found.row
-    if (found.booked) return found.row
+    if (found.booked && Date.now() < deadline) return found.row
     if (Date.now() + 20_000 > deadline) {
       const reason = last?.reason ?? 'none'
       const current = last?.state ?? 'none'
@@ -2284,6 +2324,7 @@ async function captureExplorer (browser, hash) {
       try {
         await page.goto(`${explorerOrigin()}/tx/${hash}`, { waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now()) })
       } catch (error) {
+        send.noteError(error)
         if (error.name === 'TimeoutError' && Date.now() >= deadline) break
         throw error
       }
@@ -2293,17 +2334,20 @@ async function captureExplorer (browser, hash) {
           return text.toLowerCase().includes(value.toLowerCase()) && /\bSuccess\b/.test(text)
         }, hash, { timeout: Math.min(5_000, Math.max(1, deadline - Date.now())) })
       } catch (error) {
+        send.noteError(error)
         if (error.name !== 'TimeoutError') throw error
         if (Date.now() >= deadline) break
         state.explorerReloads++
         continue
       }
-      await maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], false, 'explorer', [hash], 'explorer-capture')
+      if (Date.now() >= deadline) break
+      await readBeforeDeadline(deadline, () => maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], false, 'explorer', [hash], 'explorer-capture'))
       registerShot(name, filePath)
       return
     }
     throw new CheckError('explorer-capture', 'explorer did not show the hash and Success within 5 minutes')
   } catch (error) {
+    send.noteError(error)
     if (error instanceof CheckError) throw error
     throw new CheckError('explorer-capture', 'explorer capture failed')
   } finally {
@@ -2315,18 +2359,19 @@ function shortenedTx (hash) {
   return (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
 }
 
-async function captureBookingPage (browser, session, uid, expected, keep, onCompleted) {
+async function captureBookingPage (browser, session, uid, expected, keep, onCompleted, deadline) {
   const name = bookingShotName(uid, session)
   const filePath = absentShot(name, 'booking-capture')
+  const read = action => deadline === undefined ? action() : readBeforeDeadline(deadline, action)
   let context
   try {
     context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } })
-    const page = await context.newPage()
-    await page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?session=${encodeURIComponent(session)}&lang=en`)
+    const page = await read(() => context.newPage())
+    await read(() => page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?session=${encodeURIComponent(session)}&lang=en`))
     const stateCheck = expected.find(item => item.label === 'State')
     const waitForState = async () => {
       try {
-        const handle = await page.waitForFunction(({ checks, allowCompleted }) => {
+        const handle = await read(() => page.waitForFunction(({ checks, allowCompleted }) => {
           const lines = (globalThis.document.body?.innerText || '').split('\n').map(line => line.trim()).filter(Boolean)
           const valueFor = label => {
             const indexes = lines.flatMap((line, index) => line === label ? [index] : [])
@@ -2337,9 +2382,10 @@ async function captureBookingPage (browser, session, uid, expected, keep, onComp
             return (item.lowercase ? value?.toLowerCase() : value) === item.value ||
               (item.label === 'State' && allowCompleted && value === 'Completed')
           }) && valueFor('State')
-        }, { checks: expected, allowCompleted: Boolean(onCompleted) }, { timeout: 60_000 })
-        return await handle.jsonValue()
+        }, { checks: expected, allowCompleted: Boolean(onCompleted) }, { timeout: 60_000 }))
+        return await read(() => handle.jsonValue())
       } catch (error) {
+        send.noteError(error)
         if (error.name !== 'TimeoutError') throw error
         throw new CheckError('booking-capture', 'Booking page did not show id, hash and state within 60 seconds')
       }
@@ -2347,18 +2393,19 @@ async function captureBookingPage (browser, session, uid, expected, keep, onComp
     let shown = await waitForState()
     while (true) {
       if (shown !== stateCheck.value) {
-        await onCompleted()
+        await read(onCompleted)
         keep = keep.map(value => value === stateCheck.value ? shown : value)
         stateCheck.value = shown
       }
-      await maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], true, 'booking', keep, 'booking-capture')
+      await read(() => maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], true, 'booking', keep, 'booking-capture'))
       const after = await waitForState()
       if (after === shown) break
-      await assertShotRedacted(filePath)
+      await read(() => assertShotRedacted(filePath))
       shown = after
     }
     registerShot(name, filePath)
   } catch (error) {
+    send.noteError(error)
     if (error instanceof CheckError) throw error
     throw new CheckError('booking-capture', 'booking capture failed')
   } finally {
@@ -2366,7 +2413,7 @@ async function captureBookingPage (browser, session, uid, expected, keep, onComp
   }
 }
 
-async function captureBooking (browser, session, hash, sale) {
+async function captureBooking (browser, session, hash, sale, deadline) {
   const stateText = sale.state === 'Completed' ? 'Completed' : 'Payout in progress'
   const inputTx = shortenedTx(hash)
   await captureBookingPage(browser, session, sale.uid, [
@@ -2375,8 +2422,8 @@ async function captureBooking (browser, session, hash, sale) {
     { label: 'State', value: stateText },
     { label: 'Input TX', value: inputTx, lowercase: true }
   ], [String(sale.id), 'Sell', stateText, inputTx], sale.state === 'PayoutInProgress'
-    ? async () => { await assertModuleStatus(await refreshCompletedSale(session, hash, sale), session, hash) }
-    : undefined)
+    ? async () => { await assertModuleStatus(await refreshCompletedSale(session, hash, sale, deadline), session, hash, deadline) }
+    : undefined, deadline)
 }
 
 async function capturePurchaseBooking (browser, session, hash, row) {
@@ -2389,25 +2436,26 @@ async function capturePurchaseBooking (browser, session, hash, row) {
   ], [String(row.id), 'Buy', 'Completed', outputTx])
 }
 
-async function captureEvidence (session, hash, sale) {
+async function captureEvidence (session, hash, sale, deadline) {
   let browser
   try {
     try {
       browser = await chromium.launch({ headless: true })
-    } catch {
+    } catch (error) {
+      send.noteError(error)
       throw new CheckError('explorer-capture', 'explorer capture failed')
     }
     state.browser = browser
+    await captureBooking(browser, session, hash, sale, deadline)
     await captureExplorer(browser, hash)
-    await captureBooking(browser, session, hash, sale)
   } finally {
     state.browser = null
     if (browser) await browser.close().catch(() => {})
   }
 }
 
-async function refreshCompletedSale (session, hash, sale) {
-  const found = inspectSaleRows(await readTransactions(session), hash)
+async function refreshCompletedSale (session, hash, sale, deadline) {
+  const found = inspectSaleRows(await readTransactions(session, false, deadline), hash)
   if (sale.state !== 'PayoutInProgress' || found.row?.state !== 'Completed' ||
     found.row.id !== sale.id || found.row.uid !== sale.uid) {
     throw new CheckError('backend-state', 'backend did not confirm the same sale advancing to Completed')
@@ -2415,22 +2463,27 @@ async function refreshCompletedSale (session, hash, sale) {
   return found.row
 }
 
-async function assertModuleStatus (sale, session, hash) {
+async function assertModuleStatus (sale, session, hash, deadline) {
   if (sale.state !== 'PayoutInProgress' && sale.state !== 'Completed') {
     throw new CheckError('module-status', 'module status does not match the sale')
   }
   let detail
   try {
-    detail = await state.fiat.getTransactionDetail(String(sale.uid))
-  } catch {
+    const read = () => state.fiat.getTransactionDetail(String(sale.uid))
+    detail = deadline === undefined ? await read() : await readBeforeDeadline(deadline, read)
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('module-status', 'module detail failed')
   }
   if (sale.state === 'PayoutInProgress' && detail?.status === 'completed') {
-    sale = await refreshCompletedSale(session, hash, sale)
+    sale = await refreshCompletedSale(session, hash, sale, deadline)
   }
   const expected = sale.state === 'Completed' ? 'completed' : 'in_progress'
   if (detail?.cryptoAsset !== selectedAsset().symbol || detail?.fiatCurrency !== 'EUR' || detail?.status !== expected) {
     throw new CheckError('module-status', 'module status does not match the sale')
+  }
+  if (deadline !== undefined && Date.now() >= deadline) {
+    throw new CheckError('backend-deadline', 'sale booking deadline reached')
   }
   state.evidence.moduleStatus = {
     cryptoAsset: detail.cryptoAsset,
@@ -2465,7 +2518,8 @@ async function assertClosedBackendAndTree (prelude) {
   try {
     porcelain = git(['status', '--porcelain'])
     head = git(['rev-parse', 'HEAD'])
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('git', 'git failed')
   }
   state.evidence.dirty = porcelain !== ''
@@ -2476,6 +2530,7 @@ async function assertClosedBackendAndTree (prelude) {
   try {
     assertTrackedInputs(head)
   } catch (error) {
+    send.noteError(error)
     state.evidence.dirty = true
     throw new CheckError('dirty-tree', error.message)
   }
@@ -2483,15 +2538,19 @@ async function assertClosedBackendAndTree (prelude) {
 
 async function assertClosed (prelude) {
   await assertClosedBackendAndTree(prelude)
-  const options = state.options
+  assertInstalledBundle(prelude, 'the run')
+}
+
+function assertInstalledBundle (prelude, phase) {
   let bundleSha
   try {
-    bundleSha = installedBundleSha(options.udid)
-  } catch {
+    bundleSha = installedBundleSha(state.options.udid)
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('bundle', 'installed main.jsbundle cannot be read')
   }
   if (bundleSha !== prelude.build.mainJsbundleSha256) {
-    throw new CheckError('bundle', 'installed main.jsbundle changed during the run')
+    throw new CheckError('bundle', `installed main.jsbundle changed during ${phase}`)
   }
 }
 
@@ -2611,8 +2670,7 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   const before = await rejectBalances(prelude, depositAddress, fromBlock)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   const flow2 = await runFlow(join(flowDir, 'sell-2-reject.yaml'), sendFlowEnv(depositRaw))
-  const confirmations = confirmationCount(flow2.stdout)
-  flow2.stdout = ''
+  const { confirmations } = flow2
   state.evidence.walletConfirmations = confirmations
   if (confirmations !== 0) {
     throw new CheckError('wallet-confirmations', `completed send-confirm taps: ${confirmations}`, state.failedStep)
@@ -2734,7 +2792,7 @@ async function followPurchase (session, externalId, baseline, followMinutes) {
   let last = null
   try {
     while (true) {
-      if (state.interrupted) throw new CheckError('interrupted', 'nothing paid')
+      if (state.interrupted) throw new CheckError('interrupted', 'purchase may still be pending')
       const rows = await readTransactions(session, false, deadline)
       const fresh = rows.filter(row => row && row.type === 'Buy' && row.id != null && !baseline.has(String(row.id)))
       const foreign = fresh.filter(row => row.externalTransactionId !== externalId)
@@ -2746,7 +2804,10 @@ async function followPurchase (session, externalId, baseline, followMinutes) {
         if (FAILED_STATES.has(last.state)) {
           throw new CheckError('backend-state', `state ${last.state}; reason ${last.reason ?? 'none'}`)
         }
-        if (last.state === 'Completed' && /^0x[0-9a-fA-F]{64}$/.test(String(last.outputTxId ?? ''))) return last
+        if (last.state === 'Completed') {
+          if (!isTransactionHash(last.outputTxId)) throw new CheckError('backend-shape', 'outputTxId is not a 32-byte hash')
+          return last
+        }
       }
       if (Date.now() + 30_000 > deadline) {
         throw new CheckError('backend-deadline', `last state ${last?.state ?? 'none'}`)
@@ -2789,11 +2850,13 @@ function purchaseBackendFields (row, externalTransactionId) {
 }
 
 async function checkPurchaseChain (prelude, row) {
-  const hash = String(row.outputTxId).toLowerCase()
+  if (!isTransactionHash(row.outputTxId)) throw new CheckError('chain', 'outputTxId is not a 32-byte hash')
+  const hash = row.outputTxId.toLowerCase()
   let raw
   try {
     raw = await readReceipt(hash)
   } catch (error) {
+    send.noteError(error)
     if (error instanceof CheckError) throw new CheckError('chain', error.message)
     throw new CheckError('chain', 'receipt read failed')
   }
@@ -2906,7 +2969,8 @@ async function purchaseDetailByExternalId (externalTransactionId) {
   let detail
   try {
     detail = await state.fiat.getTransactionDetail(externalTransactionId, { idType: 'externalTransactionId' })
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('module-status', 'module detail failed')
   }
   if (!purchaseDetailIsCompleted(detail)) {
@@ -2919,7 +2983,8 @@ async function purchaseDetailByUid (row) {
   let detail
   try {
     detail = await state.fiat.getTransactionDetail(String(row.uid))
-  } catch {
+  } catch (error) {
+    send.noteError(error)
     throw new CheckError('module-status', 'module detail failed')
   }
   if (!purchaseDetailIsCompleted(detail)) {
@@ -2942,7 +3007,8 @@ async function capturePurchaseEvidence (session, hash, row) {
   try {
     try {
       browser = await chromium.launch({ headless: true })
-    } catch {
+    } catch (error) {
+      send.noteError(error)
       throw new CheckError('explorer-capture', 'explorer capture failed')
     }
     state.browser = browser
@@ -2963,24 +3029,27 @@ async function buyAndCheck (prelude) {
   if (state.interrupted) throw new CheckError('interrupted', 'nothing paid')
   const externalId = purchaseExternalId(prelude.moduleHead)
   state.evidence.externalTransactionId = externalId
-  const secret = { IBAN_PATTERN: `.*${[...iban].join(' ?')}.*` }
   state.flow1Started = true
   let flow
   try {
+    send.beginPurchase(externalId)
     flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {
       BUY_CENTS: String(options.fiatCents),
-      BUY_EXT: externalId
-    }, secret)
+      BUY_EXT: externalId,
+      BUY_AMOUNT: eurText(options.fiatCents).replace(/(?:\.00|(?<=\.\d)0)$/, '').replace('.', '[.]')
+    })
   } finally {
     await clearClipboard()
   }
-  const flowCode = flow.code
-  flow.stdout = ''
-  if (flowCode !== 0) throw new CheckError('flow-buy', 'nothing paid', state.failedStep)
+  if (flow.code !== 0) throw new NotRunError('not run: purchase widget checks failed; no payment requested')
+  if (!state.shotSources.has(BUY_FLOW_SHOTS[0])) {
+    throw new NotRunError('not run: the purchase widget was not safe to capture; no payment requested')
+  }
   assertBuyFlowShots()
   await assertShotRedacted(state.shotSources.get(BUY_FLOW_SHOTS[0]))
   if (state.interrupted) throw new CheckError('interrupted', 'nothing paid')
   const session = await purchaseSession(prelude.seed, options.rpc, options.fiatCents)
+  if (state.interrupted) throw new CheckError('interrupted', 'no payment requested')
   console.log(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR`)
   const row = await followPurchase(session, externalId, prelude.buyBaseline, options.follow)
   state.evidence.backend = purchaseBackend(row)
@@ -3025,7 +3094,7 @@ function selectRehearsalPurchase (rows, id) {
   const row = hits[0]
   if (row.type !== 'Buy') throw new CheckError('backend-match', 'type is not Buy')
   if (row.state !== 'Completed') throw new CheckError('backend-match', 'state is not Completed')
-  if (typeof row.outputTxId !== 'string' || !/^0x[0-9a-fA-F]{64}$/.test(row.outputTxId)) {
+  if (!isTransactionHash(row.outputTxId)) {
     throw new CheckError('backend-match', 'outputTxId is not a 32-byte hash')
   }
   return row
@@ -3137,9 +3206,7 @@ async function sendAndCheck (prelude) {
     : { IBAN: iban, IBAN_PATTERN: `.*${[...iban].join(' ?')}.*`, SELL_ENTRY: selectedAsset().sellEntry }
   const flow1Secrets = production ? { IBAN_PATTERN: `.*${[...iban].join(' ?')}.*` } : undefined
   const flow1 = await runFlow(join(flowDir, production ? 'sell-1-widget-saved-iban.yaml' : 'sell-1-widget.yaml'), flow1Env, flow1Secrets)
-  const flow1Code = flow1.code
-  flow1.stdout = ''
-  if (flow1Code !== 0) throw new CheckError('flow-1', 'nothing sent', state.failedStep)
+  if (flow1.code !== 0) throw new CheckError('flow-1', 'nothing sent', state.failedStep)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   const pasted = await runCapture('xcrun', ['simctl', 'pbpaste', state.udid], 'ignore')
   if (pasted.code !== 0) throw new CheckError('clipboard', 'nothing sent')
@@ -3163,10 +3230,11 @@ async function sendAndCheck (prelude) {
     return
   }
   const flowEnv = sendFlowEnv(depositRaw)
+  const nonceBefore = production ? undefined : await pendingNonce(prelude.provider, prelude.account)
+  if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   send.begin()
   const flow2 = await runFlow(join(flowDir, 'sell-2-send.yaml'), flowEnv)
-  const confirmations = confirmationCount(flow2.stdout)
-  flow2.stdout = ''
+  const { confirmations } = flow2
   state.evidence.walletConfirmations = confirmations
   if (confirmations !== 1) {
     if (confirmations === 0 && flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed without reporting a completed send-confirm', state.failedStep)
@@ -3176,12 +3244,13 @@ async function sendAndCheck (prelude) {
   if (productionTarget()) state.evidence.userOperationHash = hash
   else state.evidence.hash = hash
   if (productionTarget()) await checkSponsoredChain(prelude, hash, depositAddress)
-  else if (selectedAsset().symbol === 'ETH') await checkEthChain(prelude, hash, depositAddress)
-  else await checkChain(prelude, hash, depositAddress)
+  else if (selectedAsset().symbol === 'ETH') await checkEthChain(prelude, hash, depositAddress, nonceBefore)
+  else await checkChain(prelude, hash, depositAddress, nonceBefore)
   if (flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed after send-confirm', state.failedStep)
   const chainHash = productionTarget() ? state.evidence.hash : hash
-  const sale = await assertModuleStatus(await followBackend(session, chainHash, options.follow), session, chainHash)
-  await captureEvidence(session, chainHash, sale)
+  const deadline = Date.now() + options.follow * 60_000
+  const sale = await assertModuleStatus(await followBackend(session, chainHash, deadline), session, chainHash, deadline)
+  await captureEvidence(session, chainHash, sale, deadline)
   await assertClosed(prelude)
   const explorerName = explorerShotName(chainHash)
   const bookingName = bookingShotName(sale.uid, session)
@@ -3438,13 +3507,23 @@ function releaseAccountLock () {
   send.release(lock)
 }
 
+function discardFlowOutputs () {
+  let failed = false
+  for (const dir of state.flowOutputs) {
+    try { rmSync(dir, { recursive: true, force: true }) } catch { failed = true }
+  }
+  if (failed) throw new CheckError('cleanup', 'Maestro output could not be removed')
+  state.flowOutputs.length = 0
+}
+
 function releaseResources () {
   if (state.releasePromise) return state.releasePromise
   state.releasePromise = (async () => {
     state.seedBytes?.fill(0)
     state.seedBytes = null
-    for (const dir of [...state.flowOutputs, state.shotDir].filter(Boolean)) {
-      try { rmSync(dir, { recursive: true, force: true }) } catch (error) { cleanupWarning(error) }
+    try { discardFlowOutputs() } catch (error) { cleanupWarning(error) }
+    if (state.shotDir) {
+      try { rmSync(state.shotDir, { recursive: true, force: true }) } catch (error) { cleanupWarning(error) }
     }
     try {
       if (state.browser) {
@@ -3480,57 +3559,106 @@ function releaseResources () {
   return state.releasePromise
 }
 
-async function stopChild (child) {
-  const closed = new Promise(resolve => child.once('close', resolve))
-  child.kill('SIGTERM')
+function activeChildren () {
+  const children = new Set(state.maestroChildren)
+  if (state.child) children.add(state.child)
+  return children
+}
+
+async function signalChildrenAndWait (pending, signal, timeout) {
+  if (pending.size === 0) return pending
+  const listeners = new Map()
   let timer
-  const timedOut = await Promise.race([
-    closed.then(() => false),
-    new Promise(resolve => { timer = setTimeout(() => resolve(true), 10_000) })
-  ])
-  clearTimeout(timer)
-  if (timedOut) {
-    child.kill('SIGKILL')
-    const killTimedOut = await Promise.race([
-      closed.then(() => false),
-      new Promise(resolve => { timer = setTimeout(() => resolve(true), 5_000) })
-    ])
+  const closed = new Promise(resolve => {
+    timer = setTimeout(resolve, timeout)
+    for (const subprocess of pending) {
+      const { child } = subprocess
+      const onClose = () => {
+        pending.delete(subprocess)
+        if (pending.size === 0) resolve()
+      }
+      listeners.set(child, onClose)
+      child.once('close', onClose)
+    }
+  })
+  try {
+    for (const { child, detached } of pending) {
+      try {
+        if (detached) {
+          if (child.pid !== undefined) process.kill(-child.pid, signal)
+        } else {
+          child.kill(signal)
+        }
+      } catch (error) {
+        if (error.code !== 'ESRCH') cleanupWarning(error)
+      }
+    }
+    await closed
+    return pending
+  } finally {
     clearTimeout(timer)
-    if (killTimedOut) cleanupWarning('child process did not close after SIGKILL')
+    for (const [child, onClose] of listeners) child.off('close', onClose)
   }
+}
+
+function warnUnclosedChildren (children) {
+  for (const { outDir } of children) {
+    cleanupWarning(outDir
+      ? `Maestro process group did not close after SIGKILL and may still write to ${JSON.stringify(outDir)}`
+      : 'child process did not close after SIGKILL')
+  }
+}
+
+async function forceSignalExit () {
+  console.error('wallet-ui: interrupted during cleanup; erase the simulator before the next run')
+  const pending = await signalChildrenAndWait(activeChildren(), 'SIGKILL', 5_000)
+  try { discardFlowOutputs() } catch (error) { cleanupWarning(error) }
+  warnUnclosedChildren(pending)
+  try { releaseAccountLock() } catch (error) { cleanupWarning(error) }
+  try {
+    if (state.lockHeld) {
+      rmdirSync(state.lockDir)
+      state.lockHeld = false
+    }
+  } catch (error) { cleanupWarning(error) }
+  process.exit(state.signalExitCode)
 }
 
 function installSignalHandlers () {
   const onSignal = signal => {
     const exitCode = signal === 'SIGINT' ? 130 : 143
     if (state.interrupted) {
-      console.error('wallet-ui: interrupted during cleanup; erase the simulator before the next run')
-      try { releaseAccountLock() } catch (error) { cleanupWarning(error) }
-      try {
-        if (state.lockHeld) {
-          rmdirSync(state.lockDir)
-          state.lockHeld = false
-        }
-      } catch (error) { cleanupWarning(error) }
-      process.exit(state.signalExitCode)
+      if (!state.forceExitPromise) state.forceExitPromise = forceSignalExit()
+      return
     }
     state.interrupted = true
     state.signalExitCode = exitCode
     state.signalPromise = (async () => {
       try {
         if (state.cleanupPromise) await state.cleanupPromise
-        else if (state.child) await stopChild(state.child)
+        else {
+          const pending = await signalChildrenAndWait(activeChildren(), 'SIGTERM', 10_000)
+          if (pending.size && !state.forceExitPromise) {
+            const unclosed = await signalChildrenAndWait(activeChildren(), 'SIGKILL', 5_000)
+            if (!state.forceExitPromise) warnUnclosedChildren(unclosed)
+          }
+        }
       } catch (error) { cleanupWarning(error) }
+      if (state.forceExitPromise) return state.forceExitPromise
       try {
         if (state.clipboard) await clearClipboard()
       } catch (error) { cleanupWarning(error) }
+      if (state.forceExitPromise) return state.forceExitPromise
       try { await clearWalletState() } catch (error) { cleanupWarning(error) }
       try {
         if (state.recordPromise) await state.recordPromise.catch(() => {})
+        if (state.forceExitPromise) return state.forceExitPromise
         if (!state.recordWritten) discardCopiedShots()
         if (state.options?.record && state.flow1Started && !state.recordWritten) await writeFail(new CheckError('interrupted', `received ${signal}`))
       } catch (error) { cleanupWarning(error) }
+      if (state.forceExitPromise) return state.forceExitPromise
       try { await releaseResources() } catch (error) { cleanupWarning(error) }
+      if (state.forceExitPromise) return state.forceExitPromise
       process.exit(exitCode)
     })()
   }
@@ -3640,14 +3768,16 @@ async function main () {
     else await sendAndCheck(prelude)
     await clearClipboard()
     await clearWalletState()
-    if (installedBundleSha(options.udid) !== prelude.build.mainJsbundleSha256) throw new CheckError('bundle', 'installed main.jsbundle changed during cleanup')
+    assertInstalledBundle(prelude, 'cleanup')
     const body = measuredRecord()
     body.result = 'pass'
     assertPass(body)
     await copyShots()
     if (state.interrupted) await state.signalPromise
+    discardFlowOutputs()
     state.recordPromise = writeRecord(body)
     await state.recordPromise
+    if (options.buy) send.finishPurchase()
     console.log(body.mode === 'rejected' ? 'wallet-ui pass: rejected' : `wallet-ui pass: ${body.hash}`)
   } catch (error) {
     send.noteError(error)

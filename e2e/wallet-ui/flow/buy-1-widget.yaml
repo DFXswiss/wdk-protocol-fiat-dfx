@@ -48,13 +48,27 @@ appId: io.tether.wdk.starter.reactnative
       visible: "(?i)open in .*wdk-starter-react-native.*"
     commands:
       - tapOn: "Open"
-# buy() puts the amount and the external id on the widget URL. The page opens at the top of the
-# purchase. There is no scroll: the bank details below are DFX's and are not part of the evidence.
-# The screenshot is checked by the runner's OCR guard before it is kept.
+# Stay at the top of the widget for the screenshot. Bank details are excluded from the evidence.
 - extendedWaitUntil:
     visible: "You spend"
     timeout: 90000
-- extendedWaitUntil:
-    visible: "Payment Information"
-    timeout: 120000
-- takeScreenshot: buy-widget-open
+- assertVisible: "^EUR$"
+- assertVisible: "^USDT$"
+- assertVisible: "^Polygon$"
+- runFlow:
+    when:
+      notVisible: '(?i).*[A-Z]{2}[\s\u00A0\u202F]?[0-9]{2}(?:[\s\u00A0\u202F]?[A-Z0-9]){11,30}.*'
+    commands:
+      - takeScreenshot: buy-widget-open
+# Move to the payment amount only after capturing the top of the widget.
+- runFlow:
+    when:
+      notVisible: "Amount in EUR"
+    commands:
+      - scrollUntilVisible:
+          element: "Amount in EUR"
+          direction: DOWN
+          timeout: 120000
+- assertVisible:
+    text: "^${BUY_AMOUNT}$"
+    rightOf: "Amount in EUR"

@@ -22,6 +22,7 @@ import { SafeAccountV0_3_0 } from 'abstractionkit'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import WalletManagerEvmErc4337, { WalletAccountReadOnlyEvmErc4337 } from '@tetherto/wdk-wallet-evm-erc-4337'
 import { acquireAccountLock, AccountLockError, trackSend } from './account-lock.mjs'
+import { isTransactionHash } from './dfx-live-io.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -178,14 +179,19 @@ async function l1FeeUpperBound (provider, data) {
   return BigInt(gasPriceOracleInterface.decodeFunctionResult('getL1FeeUpperBound', result)[0])
 }
 
-async function receiptCost (provider, hash, receipt) {
+async function receiptCost (provider, hash) {
   const raw = await provider.send('eth_getTransactionReceipt', [hash])
-  if (!raw) throw new Error(`Receipt unavailable for transaction ${hash}`)
-  const effectiveGasPrice = raw.effectiveGasPrice !== undefined
-    ? BigInt(raw.effectiveGasPrice)
-    : (receipt.gasPrice ?? receipt.effectiveGasPrice ?? 0n)
-  const l2 = receipt.gasUsed * effectiveGasPrice
-  const l1 = raw.l1Fee === undefined ? 0n : BigInt(raw.l1Fee)
+  if (typeof raw?.transactionHash !== 'string' || raw.transactionHash.toLowerCase() !== hash.toLowerCase()) {
+    throw new Error(`Receipt does not match transaction ${hash}`)
+  }
+  // This runner requires Base, where a receipt includes its OP Stack L1 fee.
+  for (const field of ['effectiveGasPrice', 'gasUsed', 'l1Fee']) {
+    if (typeof raw[field] !== 'string' || !/^0x[0-9a-f]+$/i.test(raw[field])) {
+      throw new Error(`Receipt for ${hash} has no usable ${field}`)
+    }
+  }
+  const l2 = BigInt(raw.gasUsed) * BigInt(raw.effectiveGasPrice)
+  const l1 = BigInt(raw.l1Fee)
   return { l2, l1, total: l2 + l1 }
 }
 
@@ -205,17 +211,25 @@ class ReceiptTimeout extends Error {
   }
 }
 
-async function waitForReceipt (provider, hash, timeout, send) {
+async function waitForReceipt (provider, hash, timeout, send, owner, nonce) {
   const deadline = Date.now() + timeout
   let timer
   try {
     const timedOut = new Promise(resolve => { timer = setTimeout(resolve, timeout, null) })
     const receipt = await Promise.race([provider.waitForTransaction(hash, 1, timeout), timedOut])
     if (receipt && Date.now() < deadline) {
-      if (receipt.hash?.toLowerCase() !== hash.toLowerCase() || receipt.logs.some(log => log.removed === true)) {
+      if (!isTransactionHash(receipt.hash) || receipt.hash.toLowerCase() !== hash.toLowerCase() || receipt.logs.some(log => log.removed === true)) {
         throw new Error('Receipt has an unexpected hash or removed log')
       }
-      return receipt
+      if (getAddress(receipt.from) !== owner) throw new Error('Receipt from is not the owner')
+      const tx = await Promise.race([provider.getTransaction(hash), timedOut])
+      if (Date.now() < deadline) {
+        if (!isTransactionHash(tx?.hash) || tx.hash.toLowerCase() !== hash.toLowerCase() ||
+          getAddress(tx.from) !== owner || tx.nonce !== nonce) {
+          throw new Error('Transaction does not match the owner and pending nonce of the send')
+        }
+        return receipt
+      }
     }
   } catch (error) {
     if (error.code !== 'TIMEOUT') throw error
@@ -405,7 +419,7 @@ async function main () {
       deploymentHash = acceptedHash(sent)
       send.noteHash(deploymentHash)
       console.log(`Deployment transaction: ${deploymentHash}`)
-      deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs, send)
+      deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs, send, owner, deploymentNonce)
       send.finish(deploymentReceipt.status)
       requireStatusOne(deploymentReceipt, 'Safe deployment')
       let deployedCode = '0x'
@@ -452,7 +466,7 @@ async function main () {
     const transferHash = acceptedHash(transferSent)
     send.noteHash(transferHash)
     console.log(`Transfer transaction: ${transferHash}`)
-    const transferReceipt = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs, send)
+    const transferReceipt = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs, send, owner, transferNonce)
     send.finish(transferReceipt.status)
     requireStatusOne(transferReceipt, 'Safe asset transfer')
 
@@ -466,9 +480,9 @@ async function main () {
 
     const ownerEthAfter = await provider.getBalance(owner)
     const deploymentCost = deploymentReceipt
-      ? await receiptCost(provider, deploymentHash, deploymentReceipt)
+      ? await receiptCost(provider, deploymentHash)
       : { l2: 0n, l1: 0n, total: 0n }
-    const transferCost = await receiptCost(provider, transferHash, transferReceipt)
+    const transferCost = await receiptCost(provider, transferHash)
     const actualGasCost = deploymentCost.total + transferCost.total
     const ownerEthSpent = ownerEthBefore - ownerEthAfter
     const maximumExpectedCost = estimatedTotalCost + actualGasCost

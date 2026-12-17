@@ -355,7 +355,7 @@
       "component": "Bank payout",
       "status": "not observed — the script stops observing at PayoutInProgress or Completed",
       "statusKind": "mixed",
-      "mechanism": "[ref 0] accepts the booked states and [ref 1] checks the module detail, rereading the backend if the module or booking page advances to Completed. The script does not read a bank debit.",
+      "mechanism": "[ref 0] accepts the booked states and [ref 1] checks the module detail, rereading the backend if the module or booking page advances to Completed. Both checks use the sale follow deadline. The script does not read a bank debit.",
       "insteadOf": "a bank transfer of the fiat amount to the payout account",
       "doesNotProve": "A green run does not prove that a bank paid the fiat amount.",
       "refs": [
@@ -373,7 +373,7 @@
         {
           "file": "e2e/real-sell.mjs",
           "anchor": [
-            "async function assertBookedModuleStatus (tools, session, hash, spec, ext, currency, entry) {"
+            "async function assertBookedModuleStatus (tools, session, hash, spec, ext, currency, entry, deadline) {"
           ],
           "span": 1,
           "style": {
