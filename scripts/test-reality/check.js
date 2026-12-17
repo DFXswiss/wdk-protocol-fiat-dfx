@@ -254,7 +254,7 @@ function checkDirectory(dir, options = {}) {
 }
 
 function run(argv, options = {}) {
-  const log = options.stdout || ((line) => console.log(line));
+  const log = options.stdout || ((line) => process.stdout.write(line + '\n'));
   const err = options.stderr || ((line) => console.error(line));
   const args = argv.slice(2);
   if (args.length > 1) {

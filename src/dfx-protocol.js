@@ -103,7 +103,7 @@ const ACCOUNT_ERRORS = {
 }
 
 function optionalString (value, name) {
-  if (value !== undefined && value.trim() === '') {
+  if (value !== undefined && (typeof value !== 'string' || value.trim() === '')) {
     throw new ValueError(`${name} must be a non-empty string`)
   }
 }
@@ -128,7 +128,7 @@ function externalTransactionId (value) {
 
 function sameAddress (left, right) {
   const evm = /^0x[0-9a-fA-F]{40}$/
-  return evm.test(left) && evm.test(right) ? left.toLowerCase() === right.toLowerCase() : left === right
+  return typeof left === 'string' && evm.test(left) && evm.test(right) ? left.toLowerCase() === right.toLowerCase() : left === right
 }
 
 function signInChallenge (environment, address) {
@@ -476,7 +476,7 @@ export default class DfxProtocol extends FiatProtocol {
     const idType = options.idType === undefined ? 'uid' : options.idType
     if (idType !== 'uid' && idType !== 'externalTransactionId') throw new ValueError("idType must be 'uid' or 'externalTransactionId'")
     if (idType === 'externalTransactionId') externalTransactionId(txId)
-    else if (txId.trim() === '') throw new ValueError('txId must be a non-empty UID')
+    else if (typeof txId !== 'string' || txId.trim() === '') throw new ValueError('txId must be a non-empty UID')
     const token = await this.#session()
     const path = `/v1/transaction/detail/single?${new URLSearchParams({ [idType === 'uid' ? 'uid' : 'external-id']: txId })}`
     let data
@@ -640,6 +640,8 @@ export default class DfxProtocol extends FiatProtocol {
     const amount = positiveAmount(isFiat ? options.fiatAmount : options.cryptoAmount)
     optionalString(options.config?.network, 'network')
     const network = options.config?.network?.toLowerCase() ?? this._config.network
+    if (typeof options.cryptoAsset !== 'string') throw new ValueError('cryptoAsset must be a string')
+    if (typeof options.fiatCurrency !== 'string') throw new ValueError('fiatCurrency must be a string')
     if (widget) {
       if (options.config?.externalTransactionId !== undefined) externalTransactionId(options.config.externalTransactionId)
       if (!this._config.network) throw new ValueError('network must be configured in the constructor to bind the account to a chain')

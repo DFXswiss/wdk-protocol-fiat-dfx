@@ -74,15 +74,15 @@ for (const environment of [process.env.DFX_ENV === 'production' ? 'production' :
   const assets = await protocol.getSupportedCryptoAssets()
   for (const [network, blockchain, asset] of cases) {
     const listed = assets.some(row => row.networkCode === network && row.code === asset)
-    console.log(`${environment} ${network} listed: ${listed}`)
+    process.stdout.write(`${environment} ${network} listed: ${listed}` + '\n')
     for (const method of ['quoteBuy', 'quoteSell']) {
       const direction = method === 'quoteBuy' ? 'buy' : 'sell'
       try {
         const quote = await protocol[method]({ cryptoAsset: asset, fiatCurrency: 'EUR', config: { network }, fiatAmount: 10000n })
-        console.log(`  ${method} ${asset}/${network}: quoted`)
+        process.stdout.write(`  ${method} ${asset}/${network}: quoted` + '\n')
         if (!listed || typeof quote?.cryptoAmount !== 'bigint') process.exitCode = 1
       } catch (error) {
-        console.log(`  ${method} ${asset}/${network}: ${err(error)}`)
+        process.stdout.write(`  ${method} ${asset}/${network}: ${err(error)}` + '\n')
         if (listed) {
           process.exitCode = 1
           continue

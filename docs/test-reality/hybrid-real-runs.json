@@ -1,6 +1,6 @@
 {
   "title": "Hybrid real runs",
-  "scope": "Covers e2e/real-sell.mjs, e2e/real-buy.mjs, e2e/bundler-send.mjs and e2e/safe-rescue.mjs. A passing sell executes the chain transfer and sandbox recognition. The smart-account sell passes bundlerUrl through, and the default URL is the public Candide Sepolia bundler [ref 0]; that registration sets no paymaster field [ref 1]. bundler-send.mjs uses the bundler URL the caller passes and sets no paymaster field [ref 2]. Those two bundlers are not stand-ins. No script in this set names a paymaster. Observation of the sale ends at booking (PayoutInProgress or Completed). The bank payout is not observed.",
+  "scope": "Covers e2e/real-sell.mjs, e2e/real-buy.mjs, e2e/bundler-send.mjs and e2e/safe-rescue.mjs. A passing sell executes the chain transfer and sandbox recognition. The smart-account sell passes bundlerUrl through, and the default URL is the public Candide Sepolia bundler [ref 0]; that registration sets no paymaster field [ref 1]. bundler-send.mjs uses the bundler URL the caller passes and sets no paymaster field [ref 2]. Those two bundlers are not stand-ins. No script in this set names a paymaster. A smart-account sale derives the caller-selected Safe and checks it against the sandbox allowlist before sign-in [ref 3]. The sell script [ref 4] and buy script [ref 5] capture evidence through the shared helper, which stages and scans each image before keeping it [ref 6]. Outside explorer images, the scanner retains digit-only parts and removes exact run values and renderings and matching run-hex fragments with at least eight normalized characters and either 0x or a letter from a to f. It joins the remaining text without whitespace and checks it for IBAN-shaped text [ref 7]. Observation of the sale ends at booking (PayoutInProgress or Completed). The bank payout is not observed.",
   "refs": [
     {
       "file": "e2e/real-sell.mjs",
@@ -37,6 +37,75 @@
         "})"
       ],
       "span": 8,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/real-sell.mjs",
+      "anchor": [
+        "smartAccount = await smartWdk.getAccount('sepolia', options.safeIndex)",
+        "smartAddress = getAddress(await smartAccount.getAddress())",
+        "if (!isAllowedAddress(allowedAddresses, smartAddress)) {"
+      ],
+      "span": 3,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/real-sell.mjs",
+      "anchor": [
+        "const sha256 = await captureEvidenceImage(filePath, kind, () => page.screenshot({"
+      ],
+      "span": 1,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/real-buy.mjs",
+      "anchor": [
+        "const sha256 = await captureEvidenceImage(filePath, 'explorer', () => page.screenshot({ type: 'png' }),"
+      ],
+      "span": 1,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/dfx-live-io.mjs",
+      "anchor": [
+        "await writeFile(source, bytes, { flag: 'wx', mode: 0o600 })",
+        "await assertEvidenceImage(file, source, values, scanEvidenceImage, message => { throw new Error(message) }, iban, kind)",
+        "if (!await accept() || evidenceInterrupted) return",
+        "const sha256 = createHash('sha256').update(bytes).digest('hex')",
+        "await link(source, file)"
+      ],
+      "span": 5,
+      "style": {
+        "kind": "abs",
+        "backtick": true
+      }
+    },
+    {
+      "file": "e2e/dfx-live-io.mjs",
+      "anchor": [
+        "if (kind !== 'explorer') {",
+        "const omitFromIbanCheck = part => !/^\\d+$/.test(part) &&",
+        "(runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))",
+        "const remaining = tokens.map(token => token.replace(EVIDENCE_PARTS, part => {",
+        "if (omitFromIbanCheck(part)) return ''",
+        "if (!TRUNCATION.test(part)) return part",
+        "return part.split(TRUNCATION).map(piece => omitFromIbanCheck(piece) ? '' : piece).join('…')",
+        "})).join('')",
+        "if (IBAN_SHAPED.test(remaining)) fail(`${kind}: IBAN-shaped text`)"
+      ],
+      "span": 9,
       "style": {
         "kind": "abs",
         "backtick": true
@@ -271,7 +340,7 @@
       "component": "Payout IBAN",
       "status": "fake — invented per run, a placeholder that looks real",
       "statusKind": "fake",
-      "mechanism": "[ref 0] builds a Swiss IBAN. The BBAN starts with clearing 00000 and twelve random digits, and the two check digits are 98 minus the mod-97 remainder of the BBAN followed by 121700. [ref 1] builds one for the EOA and a different one for the Safe. [ref 2] types the number into the IBAN field. [ref 3] selects that same number when it is already listed. [ref 4] keeps a paymentInfos response only when the request IBAN is that number.",
+      "mechanism": "[ref 0] builds a Swiss IBAN. The BBAN starts with clearing 00000 and twelve random digits, and the two check digits are 98 minus the mod-97 remainder of the BBAN followed by 121700. [ref 1] builds one for the EOA and a different one for the Safe. [ref 2] types the number into the IBAN field. [ref 3] selects that same number when it is already listed. [ref 4] keeps a paymentInfos response only when the request IBAN is that number. The observed response reader accepts absent or identity content encoding before reading the bounded body [ref 5].",
       "insteadOf": "an IBAN of a bank account the seller holds",
       "doesNotProve": "A green run does not prove that a bank would accept this number or pay the sale to an account the seller holds.",
       "refs": [
@@ -340,6 +409,21 @@
             "const request = capture.request",
             "if (!request || request.externalTransactionId !== ext) return false",
             "if (compact(request.iban) !== compact(iban)) return false"
+          ],
+          "span": 5,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/dfx-live-io.mjs",
+          "anchor": [
+            "const encoding = headers?.['content-encoding']",
+            "if (encoding !== undefined && (typeof encoding !== 'string' || encoding.trim().toLowerCase() !== 'identity')) {",
+            "throw new ObservedResponseLengthError('Observed DFX response requires absent or identity content-encoding')",
+            "}",
+            "const body = await response.body()"
           ],
           "span": 5,
           "style": {

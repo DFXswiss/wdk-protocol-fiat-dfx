@@ -9,13 +9,13 @@ import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import {
   chmodSync, closeSync, constants, fchmodSync, fstatSync, lstatSync, mkdirSync,
-  openSync, readFileSync, readSync, realpathSync, rmSync, statSync, unlinkSync, writeFileSync
+  openSync, readFileSync, readSync, realpathSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Interface, getAddress, id, parseUnits } from 'ethers'
 import { numberText, parseNumbers } from '../../src/json.js'
-import { readDfxJson } from '../dfx-live-io.mjs'
+import { assertEvidenceImage, createEvidenceStage, discardEvidenceStage, operationStart, readDfxJson, scanEvidenceImage, stopEvidenceScans } from '../dfx-live-io.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const VERSION_URL = 'https://api.dfx.swiss/version'
@@ -40,8 +40,8 @@ const HERMES_MAGIC = Buffer.from([0xc6, 0x1f, 0xbc, 0x03, 0xc1, 0x03, 0x19, 0x1f
 const WORKLET_ID_PREFIX = Buffer.from('"id":"', 'utf16le')
 const WORKLET_TIMESTAMP_PREFIX = Buffer.from('// Generated at: ', 'utf16le')
 const WALLET_INTERFACE = 'wdk-starter-react-native in the iOS simulator, driven by Maestro'
-// The purchase run executes run-sale.mjs, build.sh, starter.patch, the module under src/,
-// flow/buy-1-widget.yaml and flow/cleanup.yaml; none of those may differ.
+// The purchase inputs include the runner, shared helpers, build, module, purchase and cleanup flows,
+// and screenshot vocabulary. Only these sale-specific or documentation paths may differ.
 const CARRY_OVER_PATHS = Object.freeze([
   'e2e/wallet-ui/flow/sell-1-widget-saved-iban.yaml',
   'e2e/wallet-ui/flow/sell-1-widget.yaml',
@@ -58,7 +58,7 @@ class CheckError extends Error {
   }
 }
 
-const state = { headDir: '', protocolFile: '' }
+const state = { stageDir: '', headDir: '', protocolFile: '', interrupted: false }
 
 function fail (check, message) {
   throw new CheckError(check, message)
@@ -1069,12 +1069,8 @@ function assertSaleTransfer (receipt, sale) {
   if (paymaster === sale.account) fail('chain', 'UserOperationEvent paymaster is the account')
   const end = hexQuantity(opLogs[0].logIndex)
   if (end === null) fail('chain', 'UserOperationEvent has no log index')
-  let start = -1n
-  for (const log of boundaries) {
-    const index = hexQuantity(log.logIndex)
-    if (index === null) fail('chain', 'UserOperationEvent has no log index')
-    if (index < end && index > start) start = index
-  }
+  const start = operationStart(boundaries, opLogs[0], BEFORE_EXECUTION_TOPIC,
+    log => hexQuantity(log.logIndex), message => fail('chain', message))
   const operationTransfers = logs.filter(log => {
     if (!isUsdtTransfer(log)) return false
     const index = hexQuantity(log.logIndex)
@@ -1144,9 +1140,9 @@ function ensureDir (path, track) {
   }
 }
 
-function copyShot (sourceDir, destDir, name, expectedSha) {
+async function copyShot (sourceDir, stageDir, destDir, name, expectedSha, values) {
   const source = shotPath(sourceDir, name)
-  const dest = join(destDir, name)
+  const staged = join(stageDir, name)
   const bytes = readNoFollow(source, 'screenshots', `${name} cannot be read`)
   let stat
   try {
@@ -1159,7 +1155,7 @@ function copyShot (sourceDir, destDir, name, expectedSha) {
   if (sha256(bytes) !== expectedSha.toLowerCase()) fail('screenshots', `${name} hash does not match the record`)
   let fd
   try {
-    fd = openSync(dest, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+    fd = openSync(staged, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
     writeFileSync(fd, bytes)
     fchmodSync(fd, 0o600)
   } catch (error) {
@@ -1168,10 +1164,11 @@ function copyShot (sourceDir, destDir, name, expectedSha) {
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
-  const copied = readNoFollow(dest, 'output', `${name} copy cannot be read`)
+  await assertEvidenceImage(name, staged, values, scanEvidenceImage, message => fail('screenshots', message))
+  const copied = readNoFollow(staged, 'output', `${name} copy cannot be read`)
   const digest = sha256(copied)
   if (digest !== expectedSha.toLowerCase()) fail('screenshots', `${name} copy hash does not match the record`)
-  const rel = relative(repoRoot, dest).split(sep).join('/')
+  const rel = relative(repoRoot, join(destDir, name)).split(sep).join('/')
   if (rel.startsWith('..') || isAbsolute(rel)) fail('output', 'evidence path is outside the repository')
   return { datei: rel, sha256: digest }
 }
@@ -1210,23 +1207,31 @@ function protocolPath () {
   return isAbsolute(listed) ? listed : resolve(repoRoot, listed)
 }
 
-function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
-  const headDir = join(repoRoot, 'e2e', 'wallet-ui', 'out', 'evidence', sale.moduleHead)
+async function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
+  const evidenceDir = join(repoRoot, 'e2e', 'wallet-ui', 'out', 'evidence')
+  const headDir = join(evidenceDir, sale.moduleHead)
   const purchaseDir = join(headDir, 'purchase')
   const saleDir = join(headDir, 'sale')
   const destination = protocolPath()
   absent(headDir)
   absent(destination)
-  mkdirSync(join(repoRoot, 'e2e', 'wallet-ui', 'out', 'evidence'), { recursive: true })
-  ensureDir(headDir, true)
-  ensureDir(purchaseDir)
-  ensureDir(saleDir)
-  const copiedPurchase = new Map(shots.purchaseNames.map(name => {
-    return [name, copyShot(dirs.purchaseScreenshots, purchaseDir, name, shots.purchaseShots.get(name))]
-  }))
-  const copiedSale = new Map(shots.saleNames.map(name => {
-    return [name, copyShot(dirs.saleScreenshots, saleDir, name, shots.saleShots.get(name))]
-  }))
+  mkdirSync(evidenceDir, { recursive: true })
+  state.stageDir = createEvidenceStage(evidenceDir)
+  const stagedPurchase = join(state.stageDir, 'purchase')
+  const stagedSale = join(state.stageDir, 'sale')
+  ensureDir(stagedPurchase)
+  ensureDir(stagedSale)
+  const copiedPurchase = new Map()
+  const copiedSale = new Map()
+  const currencyAndChain = ['USDT', 'EUR', 'POL', 'Polygon', USDT]
+  const purchaseValues = [...currencyAndChain, purchase.account, purchase.hash, purchase.payoutFrom, purchase.uid, purchase.id, purchase.externalId]
+  const saleValues = [...currencyAndChain, sale.account, sale.hash, sale.userOperationHash, sale.depositAddress, sale.paymaster, sale.uid, sale.id]
+  for (const name of shots.purchaseNames) {
+    copiedPurchase.set(name, await copyShot(dirs.purchaseScreenshots, stagedPurchase, purchaseDir, name, shots.purchaseShots.get(name), purchaseValues))
+  }
+  for (const name of shots.saleNames) {
+    copiedSale.set(name, await copyShot(dirs.saleScreenshots, stagedSale, saleDir, name, shots.saleShots.get(name), saleValues))
+  }
   const protocol = {
     version: 2,
     art: 'echt',
@@ -1293,6 +1298,12 @@ function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
       }
     }
   }
+  if (state.interrupted) fail('interrupted', 'interrupted before evidence was published')
+  ensureDir(headDir, true)
+  renameSync(stagedPurchase, purchaseDir)
+  renameSync(stagedSale, saleDir)
+  discardEvidenceStage(state.stageDir)
+  state.stageDir = ''
   writeProtocol(destination, `${JSON.stringify(protocol, null, 2)}\n`)
   state.headDir = ''
   state.protocolFile = ''
@@ -1300,12 +1311,23 @@ function writeOutputs (dirs, purchase, sale, bundle, shots, from) {
 }
 
 function cleanupPartial () {
+  if (state.stageDir) {
+    try { discardEvidenceStage(state.stageDir) } catch { console.error('write-protocol: evidence cleanup failed') }
+  }
   if (state.protocolFile) {
     try { unlinkSync(state.protocolFile) } catch { /* the partial file is already gone */ }
   }
   if (state.headDir) {
     try { rmSync(state.headDir, { recursive: true, force: true }) } catch { /* the partial directory is already gone */ }
   }
+}
+
+async function onSignal (signal) {
+  if (state.interrupted) return
+  state.interrupted = true
+  try { await stopEvidenceScans() } catch { console.error('write-protocol: scanner cleanup failed') }
+  cleanupPartial()
+  process.exit(signal === 'SIGINT' ? 130 : 143)
 }
 
 async function main () {
@@ -1323,18 +1345,23 @@ async function main () {
   const from = await assertChain(purchase, sale)
   await assertBackend(sale.backendCommitEnd)
   assertTree(sale.moduleHead)
-  const written = writeOutputs(options, purchase, sale, bundle, shots, from)
-  console.log(`run protocol written: ${written}`)
+  const written = await writeOutputs(options, purchase, sale, bundle, shots, from)
+  process.stdout.write(`run protocol written: ${written}\n`)
 }
+
+process.on('SIGINT', () => onSignal('SIGINT'))
+process.on('SIGTERM', () => onSignal('SIGTERM'))
 
 try {
   await main()
 } catch (error) {
-  cleanupPartial()
-  const check = error instanceof CheckError ? error.check : 'run'
-  const message = error instanceof CheckError
-    ? error.message
-    : String(error?.message ?? 'failed').replace(/https?:\/\/\S+/g, '[redacted]')
-  console.error(`write-protocol: ${check}: ${message}`)
-  process.exitCode = 1
+  if (!state.interrupted) {
+    cleanupPartial()
+    const check = error instanceof CheckError ? error.check : 'run'
+    const message = error instanceof CheckError
+      ? error.message
+      : String(error?.message ?? 'failed').replace(/https?:\/\/\S+/g, '[redacted]')
+    console.error(`write-protocol: ${check}: ${message}`)
+    process.exitCode = 1
+  }
 }

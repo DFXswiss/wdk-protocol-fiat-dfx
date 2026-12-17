@@ -1,7 +1,7 @@
 // Copyright 2026 DFX AG
 // SPDX-License-Identifier: Apache-2.0
 
-import DfxProtocol from '../bare.js'
+import DfxProtocol, { NoSuchElementError } from '../bare.js'
 import expected from './fixtures/bare-smoke-expected.json' with { type: 'json' }
 
 // The public owner and owner signature were derived with ethers Wallet using private key 2.
@@ -14,6 +14,7 @@ const SAFE_SIGNATURE = `0x${'11'.repeat(64)}1b`
 // See ./fixtures/bare-smoke-expected.json for the wrapper and its derivation details.
 
 let postedAuth
+let unexpectedRequest = false
 
 function reply (status, body) {
   return new Response(JSON.stringify(body), {
@@ -23,15 +24,20 @@ function reply (status, body) {
 }
 
 const fetch = async (input, init = {}) => {
-  const path = new URL(input).pathname
-  if ((init.method ?? 'GET') === 'GET' && path === '/v1/auth/signMessage') {
+  const url = new URL(input)
+  const method = init.method ?? 'GET'
+  if (method === 'GET' && url.pathname === '/v1/auth/signMessage' && url.search === `?address=${SAFE}`) {
     return reply(200, { message: CHALLENGE })
   }
-  if (init.method === 'POST' && path === '/v1/auth') {
+  if (method === 'POST' && url.pathname === '/v1/auth' && url.search === '') {
     postedAuth = JSON.parse(init.body)
     return reply(201, { accessToken: 'stub' })
   }
-  return reply(404, { message: 'Not found' })
+  if (method === 'GET' && url.pathname === '/v1/transaction/detail/single' && url.search === '?uid=bare-smoke') {
+    return reply(404, { message: 'Not found' })
+  }
+  unexpectedRequest = true
+  throw new Error('Unexpected request in the Bare smoke test')
 }
 
 const account = {
@@ -46,10 +52,10 @@ function check (name, condition, failureDetail) {
   checks++
   if (condition) {
     passed++
-    console.log(`OK ${name}`)
+    process.stdout.write(`OK ${name}` + '\n')
   } else {
     process.exitCode = 1
-    console.log(`FAIL ${name}${failureDetail ? `: ${failureDetail}` : ''}`)
+    process.stdout.write(`FAIL ${name}${failureDetail ? `: ${failureDetail}` : ''}` + '\n')
   }
 }
 
@@ -65,5 +71,8 @@ try {
 
 check('posted address is the predicted Safe', postedAuth?.address === SAFE)
 check('posted signature matches the expected ERC-6492 wrapper', postedAuth?.signature === expected.signature)
-check('transaction detail returns the stubbed 404 after login', postedAuth !== undefined && detailError?.message === 'Not found', detailError?.message ?? 'no error returned')
-console.log(`SUMMARY: ${passed}/${checks}`)
+check('fetch received only expected requests', !unexpectedRequest)
+check('transaction detail maps the stubbed 404 to NoSuchElementError after login',
+  postedAuth !== undefined && detailError?.constructor === NoSuchElementError && detailError.message === 'Not found',
+  detailError?.message ?? 'no error returned')
+process.stdout.write(`SUMMARY: ${passed}/${checks}` + '\n')

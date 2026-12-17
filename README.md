@@ -298,7 +298,7 @@ import {
 
 | Class | Use |
 | --- | --- |
-| `ValueError` | Invalid configuration, pair, network, amount, address override, UID or external ID; input-related quote errors |
+| `ValueError` | Invalid configuration, pair, network, amount, address override, UID or external ID, including non-string values in string fields. Also covers input-related quote errors. |
 | `AccountRequiredError` | `buy`/`sell` without a signing account |
 | `NoSuchElementError` | Transaction detail 404, or a Swap/Referral transaction |
 | `ProviderError` | HTTP, transport, timeout, authentication and malformed response failures |
@@ -476,13 +476,16 @@ To refresh the recording, explicitly run the following network-enabled command
 outside Jest:
 
 ```sh
-node tests/integration/record.js --seed-file /path/to/seed.txt
+node tests/integration/record.js --seed-file /path/to/seed.txt --addresses-file /path/to/addresses.json
 ```
 
 Only the recording script contacts the live sandbox. Supply the seed of an
 existing sandbox test account in a regular file owned by the current user, with
-mode `0600` or `0400` and no symlink. The recorder requires the file before
-making any request. Sign-in records the address and IP at DFX. The fixture
+mode `0600` or `0400` and no symlink. Apply the same permissions and ownership
+requirements to the addresses file. It maps environment names to arrays of
+existing test-account addresses, for example `{"sandbox":["<address>"]}`.
+The recorder derives the Ethereum account and exits 3 before any request if
+its address is absent from the sandbox list. Sign-in records the address and IP at DFX. The fixture
 excludes the authentication token and uses a placeholder for the challenge
 address.
 After recording, update the literal expectations in `tests/integration/module.test.js`
@@ -493,12 +496,17 @@ setup. Expectations must never be derived from fixture responses during a test r
 
 `e2e/live-matrix.mjs` calls the live sandbox or production API for catalogs,
 quotes, authentication, widget URLs and transaction details. It sends no on-chain
-transaction. Run it with `--seed-file /path/to/seed.txt` and use a seed for
-existing test accounts. The regular file must be owned by the current user,
-have mode `0600` or `0400`, and be free of symlinks at the file itself.
+transaction. Supply `--seed-file /path/to/seed.txt` for existing test accounts
+and `--addresses-file /path/to/addresses.json` listing their addresses under
+`sandbox` or `production` as selected. Both files must be regular files owned
+by the current user, with mode `0600` or `0400` and no symlink at the file itself.
+Each chain runs only if its derived address is listed. EVM addresses are
+compared case-insensitively and other addresses are compared exactly.
 The 100% coverage gate is measured from the combined unit and local integration suites,
 not from that script. `e2e/real-sell.mjs` and `e2e/real-buy.mjs` are real runs
-without a wallet user interface (hybrid). See [TESTING.md](https://github.com/DFXswiss/wdk-protocol-fiat-dfx/blob/develop/TESTING.md).
+without a wallet user interface (hybrid). Both scan screenshots before keeping
+them. A hybrid sale using a Safe requires `--safe-index` and a sandbox entry
+for the derived Safe address in `--addresses-file`. See [TESTING.md](https://github.com/DFXswiss/wdk-protocol-fiat-dfx/blob/develop/TESTING.md).
 
 Pull requests into `develop` are the working line. `main` only accepts `develop`,
 through the release pull request. The jobs each pull request runs are listed in

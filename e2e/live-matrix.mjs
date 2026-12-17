@@ -19,7 +19,7 @@ import WalletManagerSolana from '@tetherto/wdk-wallet-solana'
 import WalletManagerBtc from '@tetherto/wdk-wallet-btc'
 import WalletManagerSpark from '@tetherto/wdk-wallet-spark'
 import DfxProtocol from '@dfx.swiss/wdk-protocol-fiat-dfx'
-import { profileHasAddress, readDfxJson, readSigningSeed } from './dfx-live-io.mjs'
+import { isAllowedAddress, profileHasAddress, readAllowedAddresses, readDfxJson, readSigningSeed } from './dfx-live-io.mjs'
 
 const ENV = process.env.DFX_ENV === 'production' ? 'production' : 'sandbox'
 const API = ENV === 'production' ? 'https://api.dfx.swiss' : 'https://dev.api.dfx.swiss'
@@ -73,7 +73,7 @@ const masked = value => String(value).split(seed).join('[REDACTED]')
   .replace(/([?&]session=)[^&\s"<>]+/g, '$1[REDACTED]')
   .replace(/eyJ[\w-]+\.[\w-]+\.[\w-]+/g, '[REDACTED-JWT]')
 const results = []
-const log = (...a) => console.log(...a.map(masked))
+const log = (...a) => process.stdout.write(a.map(masked).join(' ') + '\n')
 const j = v => JSON.stringify(v, (_, x) => typeof x === 'bigint' ? `${x}n` : x)
 const err = e => masked(`${e?.constructor?.name} ${e?.reason ?? ''} ${e?.message}`).replace(/\s+/g, ' ').slice(0, 200)
 
@@ -200,17 +200,23 @@ const CASES = [
 
 let cli
 try {
-  cli = parseArgs({ options: { 'seed-file': { type: 'string' } }, allowPositionals: true, tokens: true })
-  if (!cli.values['seed-file'] || cli.tokens.filter(token => token.kind === 'option').length !== 1 ||
+  cli = parseArgs({
+    options: { 'seed-file': { type: 'string' }, 'addresses-file': { type: 'string' } },
+    allowPositionals: true,
+    tokens: true
+  })
+  if (!cli.values['seed-file'] || !cli.values['addresses-file'] || cli.tokens.filter(token => token.kind === 'option').length !== 2 ||
     cli.positionals.length > 1 || (cli.positionals.length === 1 && !CASES.some(c => c.chain === cli.positionals[0]))) throw new Error()
 } catch {
-  console.error(`Usage: node live-matrix.mjs --seed-file <path> [${CASES.map(c => c.chain).join('|')}]`)
+  console.error(`Usage: node live-matrix.mjs --seed-file <path> --addresses-file <path> [${CASES.map(c => c.chain).join('|')}]`)
   process.exit(2)
 }
 const [only] = cli.positionals
 let seed
+let addresses
 try {
   seed = await readSigningSeed(cli.values['seed-file'])
+  addresses = await readAllowedAddresses(cli.values['addresses-file'], ENV)
 } catch (error) {
   console.error(error.message)
   process.exit(2)
@@ -254,6 +260,10 @@ for (const c of CASES.filter(c => !only || c.chain === only)) {
     return `${fiat instanceof DfxProtocol} address=${address}`
   })
   if (!ok) continue
+  if (!isAllowedAddress(addresses, address)) {
+    skip(c.chain, 'chain not run', `${c.chain} account is not listed for ${ENV} in --addresses-file`)
+    continue
+  }
 
   const tx = await step(c.chain, 'getTransactionDetail(unknown uid) -> NoSuchElementError after auth', async () => {
     try {

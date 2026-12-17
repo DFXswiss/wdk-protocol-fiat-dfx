@@ -4,7 +4,7 @@
 import { randomBytes } from 'node:crypto'
 import {
   closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
-  readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync
+  readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { hostname, userInfo } from 'node:os'
 import { basename, join } from 'node:path'
@@ -42,7 +42,12 @@ function accountLockPath (root, chainId, address) {
 }
 
 function removalCommand (chainId, address, owner) {
-  return `node e2e/account-lock.mjs --remove --chain-id ${chainId} --account ${address} --owner-pid ${owner.pid} --owner-started ${owner.startedAt} --confirm-stopped`
+  const purchase = owner.pendingPurchase === undefined ? '' : ` --purchase-resolved ${owner.pendingPurchase}`
+  return `node e2e/account-lock.mjs --remove --chain-id ${chainId} --account ${address} --owner-pid ${owner.pid} --owner-started ${owner.startedAt} --confirm-stopped${purchase}`
+}
+
+function isExternalId (value) {
+  return typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[^A-Za-z0-9._:-]/.test(value)
 }
 
 export function trackSend () {
@@ -54,8 +59,15 @@ export function trackSend () {
   }
   return {
     begin () { pending = true },
-    beginPurchase (externalId) { pendingPurchase = externalId },
-    finishPurchase () { pendingPurchase = undefined },
+    beginPurchase (externalId, lock) {
+      if (!isExternalId(externalId) || !lock || pendingPurchase !== undefined) throw new Error('Cannot start purchase tracking')
+      lock.updatePurchase(undefined, externalId)
+      pendingPurchase = externalId
+    },
+    finishPurchase (lock) {
+      lock.updatePurchase(pendingPurchase, undefined)
+      pendingPurchase = undefined
+    },
     noteHash,
     noteError (error) {
       if (!pending && pendingPurchase === undefined) return
@@ -95,7 +107,8 @@ function readRecord (path) {
 function readOwner (lockPath) {
   const owner = readRecord(lockPath)
   if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || typeof owner.host !== 'string' || typeof owner.script !== 'string' ||
-      typeof owner.startedAt !== 'string' || new Date(owner.startedAt).toJSON() !== owner.startedAt) return null
+      typeof owner.startedAt !== 'string' || new Date(owner.startedAt).toJSON() !== owner.startedAt ||
+      (owner.pendingPurchase !== undefined && !isExternalId(owner.pendingPurchase))) return null
   return owner
 }
 
@@ -119,16 +132,20 @@ function heldLockError (lockPath, chainId, address, stat) {
   } else if (owner) {
     recovery = `run ${removalCommand(chainId, address, owner)} from the repository root`
   }
-  return new AccountLockError(`not run: account lock ${lockPath} is held${location}${details}. A send by that run may still be pending. Confirm the run has stopped, check the account's pending transactions and, for a smart account, the bundler's pending user operations. Once none are pending, ${recovery}.`)
+  const pending = owner?.pendingPurchase === undefined
+    ? 'A send or purchase by that run may still be pending.'
+    : `A bank transfer may still be pending for external transaction ID ${owner.pendingPurchase}. Check the DFX purchase status and bank transfer before removing the lock.`
+  return new AccountLockError(`not run: account lock ${lockPath} is held${location}${details}. ${pending} Confirm the run has stopped, check the account's pending transactions and, for a smart account, the bundler's pending user operations. Once all operations are resolved, ${recovery}.`)
 }
 
-function publishOwner (root, lockPath, owner) {
+function publishOwner (root, lockPath, owner, replace = false) {
   const pending = mkdtempSync(join(root, '.wdk-account-lock-'))
   try {
     const stagedOwner = join(pending, 'owner.json')
     writeFileSync(stagedOwner, JSON.stringify(owner), { flag: 'wx', mode: 0o600 })
     try {
-      linkSync(stagedOwner, lockPath)
+      if (replace) renameSync(stagedOwner, lockPath)
+      else linkSync(stagedOwner, lockPath)
       return true
     } catch (error) {
       if (error.code === 'EEXIST') return false
@@ -190,10 +207,10 @@ export async function acquireAccountLock ({ chainId, account, script }) {
     }
     if (!publishOwner(root, lockPath, owner)) throw heldLockError(lockPath, chainId, address)
 
-    return (pendingHashes, pendingPurchase) => {
+    const release = (pendingHashes, pendingPurchase) => {
       if (pendingPurchase !== undefined) {
         console.error(`Account lock ${JSON.stringify(lockPath)} retained because the purchase may still be pending. External transaction ID: ${pendingPurchase}.`)
-        console.error(`After confirming the run has stopped and the purchase is resolved, run ${removalCommand(chainId, address, owner)} from the repository root.`)
+        console.error(`After confirming the run has stopped and the purchase is resolved, run ${removalCommand(chainId, address, { ...owner, pendingPurchase })} from the repository root.`)
         return
       }
       if (pendingHashes !== undefined) {
@@ -204,13 +221,24 @@ export async function acquireAccountLock ({ chainId, account, script }) {
       try {
         if (lockDirectory() !== root) throw new Error('Lock directory changed')
         const result = withGuard(`${lockPath}.guard`, () => {
-          if (readOwner(lockPath)?.token === owner.token) unlinkSync(lockPath)
+          const current = readOwner(lockPath)
+          if (current?.token === owner.token && current.pendingPurchase === undefined) unlinkSync(lockPath)
         })
         if (result === null) console.error(`Guard is held. Account lock ${JSON.stringify(lockPath)} was left for manual removal with account-lock.mjs.`)
       } catch {
         console.error(`Could not release account lock ${JSON.stringify(lockPath)}. Inspect the lock and its guard before recovery.`)
       }
     }
+    release.updatePurchase = (previous, next) => {
+      if (lockDirectory() !== root) throw new Error('Lock directory changed')
+      const updated = withGuard(`${lockPath}.guard`, () => {
+        const current = readOwner(lockPath)
+        if (current?.token !== owner.token || current.pendingPurchase !== previous) return false
+        return publishOwner(root, lockPath, { ...current, pendingPurchase: next }, true)
+      })
+      if (!updated) throw new Error('Could not update purchase tracking in the account lock')
+    }
+    return release
   } catch (error) {
     if (error instanceof AccountLockError) throw error
     throw new AccountLockError('not run: cannot acquire account lock', { cause: error })
@@ -231,6 +259,7 @@ function parseRemovalArgs (args) {
       case '--account':
       case '--owner-pid':
       case '--owner-started':
+      case '--purchase-resolved':
         index += 1
         options.set(flag, args[index])
         break
@@ -243,17 +272,19 @@ function parseRemovalArgs (args) {
   const ownerPidArg = options.get('--owner-pid')
   const ownerPid = Number(ownerPidArg)
   const ownerStarted = options.get('--owner-started')
+  const purchaseResolved = options.get('--purchase-resolved')
   if (!options.has('--remove') || !options.has('--confirm-stopped') ||
       !/^(?:0|[1-9][0-9]*)$/.test(chainId) || !/^0x[0-9a-f]{40}$/i.test(account) ||
       !/^[0-9]+$/.test(ownerPidArg) || !Number.isSafeInteger(ownerPid) || ownerPid <= 0 ||
-      new Date(ownerStarted).toJSON() !== ownerStarted) return null
-  return { chainId, address: account.toLowerCase(), ownerPid, ownerStarted }
+      new Date(ownerStarted).toJSON() !== ownerStarted ||
+      (options.has('--purchase-resolved') && !isExternalId(purchaseResolved))) return null
+  return { chainId, address: account.toLowerCase(), ownerPid, ownerStarted, purchaseResolved }
 }
 
 function removeAccountLock (args) {
   const options = parseRemovalArgs(args)
   if (!options) {
-    console.error('Usage: node e2e/account-lock.mjs --remove --chain-id <id> --account <address> --owner-pid <pid> --owner-started <iso> --confirm-stopped')
+    console.error('Usage: node e2e/account-lock.mjs --remove --chain-id <id> --account <address> --owner-pid <pid> --owner-started <iso> --confirm-stopped [--purchase-resolved <external-id>]')
     return 2
   }
 
@@ -265,7 +296,7 @@ function removeAccountLock (args) {
     const status = withGuard(guardPath, () => {
       const stat = lstatSync(lockPath, { throwIfNoEntry: false })
       if (!stat) {
-        console.log(`No account lock exists at ${JSON.stringify(lockPath)}.`)
+        process.stdout.write(`No account lock exists at ${JSON.stringify(lockPath)}.\n`)
         return 0
       }
       if (!stat.isFile()) {
@@ -281,7 +312,11 @@ function removeAccountLock (args) {
         console.error(`Account lock ${JSON.stringify(lockPath)} now belongs to a different run${ownerDetails(owner)}.`)
         return 3
       }
-      console.log(`Removing account lock ${JSON.stringify(lockPath)}${ownerDetails(owner)}.`)
+      if (owner.pendingPurchase !== undefined && options.purchaseResolved !== owner.pendingPurchase) {
+        console.error(`A bank transfer may still be pending. After resolving the purchase, pass --purchase-resolved ${owner.pendingPurchase}.`)
+        return 3
+      }
+      process.stdout.write(`Removing account lock ${JSON.stringify(lockPath)}${ownerDetails(owner)}.\n`)
       unlinkSync(lockPath)
       return 0
     })

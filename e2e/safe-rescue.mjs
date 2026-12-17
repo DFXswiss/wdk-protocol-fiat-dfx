@@ -179,10 +179,18 @@ async function l1FeeUpperBound (provider, data) {
   return BigInt(gasPriceOracleInterface.decodeFunctionResult('getL1FeeUpperBound', result)[0])
 }
 
-async function receiptCost (provider, hash) {
+async function receiptCost (provider, confirmed) {
+  const hash = confirmed.hash
   const raw = await provider.send('eth_getTransactionReceipt', [hash])
   if (typeof raw?.transactionHash !== 'string' || raw.transactionHash.toLowerCase() !== hash.toLowerCase()) {
     throw new Error(`Receipt does not match transaction ${hash}`)
+  }
+  const quantityMatches = (field, expected) => typeof raw[field] === 'string' &&
+    /^0x[0-9a-f]+$/i.test(raw[field]) && BigInt(raw[field]) === BigInt(expected)
+  if (!isTransactionHash(raw.blockHash) || !isTransactionHash(confirmed.blockHash) ||
+      raw.blockHash.toLowerCase() !== confirmed.blockHash.toLowerCase() ||
+      !quantityMatches('blockNumber', confirmed.blockNumber) || !quantityMatches('status', confirmed.status)) {
+    throw new Error(`Fee receipt for ${hash} differs from the confirmed block or status`)
   }
   // This runner requires Base, where a receipt includes its OP Stack L1 fee.
   for (const field of ['effectiveGasPrice', 'gasUsed', 'l1Fee']) {
@@ -371,27 +379,27 @@ async function main () {
     const estimatedDeploymentCost = deployGas * maxFeePerGas + deployL1Fee
     const estimatedTransferCost = transferGas * maxFeePerGas + transferL1Fee
     const estimatedTotalCost = estimatedDeploymentCost + estimatedTransferCost
-    console.log(`chainId: ${chainId}`)
-    console.log(`Owner: ${owner}`)
-    console.log(`Safe: ${safe}`)
-    console.log(`Safe deployed: ${deployed ? 'yes' : 'no'}`)
-    console.log(options.native ? 'Asset: native ETH' : `Token: ${options.token}`)
-    console.log(`Safe ${options.native ? 'ETH' : 'token'} balance: ${formatUnits(balance, decimals)}`)
-    console.log(`Destination ${options.native ? 'ETH' : 'token'} balance: ${formatUnits(destinationBalanceBefore, decimals)}`)
-    if (balance === 0n) console.log(`No ${options.native ? 'ETH' : 'token'} balance to recover; --send would stop before any transaction.`)
-    console.log(`Owner ETH balance: ${formatEther(ownerEthBefore)}`)
-    console.log(`Estimated deployment gas: ${deployed ? 'not needed (already deployed)' : deployGas}`)
-    console.log(`Estimated transfer gas: ${deployed ? transferGas : `approximately ${transferGas} (Safe is undeployed; conservative allowance)`}`)
-    console.log(`Priority fee: ${formatUnits(priorityFeeWei, 9)} gwei`)
-    console.log(`Max fee per gas: ${formatUnits(maxFeePerGas, 9)} gwei`)
-    console.log(`Deployment L1 fee upper bound: ${formatEther(deployL1Fee)} ETH`)
-    console.log(`Transfer L1 fee upper bound: ${formatEther(transferL1Fee)} ETH`)
-    console.log(`Estimated deployment cost: ${formatEther(estimatedDeploymentCost)} ETH`)
-    console.log(`Estimated transfer cost: ${formatEther(estimatedTransferCost)} ETH`)
-    console.log(`Estimated total cost: ${formatEther(estimatedTotalCost)} ETH`)
+    process.stdout.write(`chainId: ${chainId}` + '\n')
+    process.stdout.write(`Owner: ${owner}` + '\n')
+    process.stdout.write(`Safe: ${safe}` + '\n')
+    process.stdout.write(`Safe deployed: ${deployed ? 'yes' : 'no'}` + '\n')
+    process.stdout.write((options.native ? 'Asset: native ETH' : `Token: ${options.token}`) + '\n')
+    process.stdout.write(`Safe ${options.native ? 'ETH' : 'token'} balance: ${formatUnits(balance, decimals)}` + '\n')
+    process.stdout.write(`Destination ${options.native ? 'ETH' : 'token'} balance: ${formatUnits(destinationBalanceBefore, decimals)}` + '\n')
+    if (balance === 0n) process.stdout.write(`No ${options.native ? 'ETH' : 'token'} balance to recover; --send would stop before any transaction.` + '\n')
+    process.stdout.write(`Owner ETH balance: ${formatEther(ownerEthBefore)}` + '\n')
+    process.stdout.write(`Estimated deployment gas: ${deployed ? 'not needed (already deployed)' : deployGas}` + '\n')
+    process.stdout.write(`Estimated transfer gas: ${deployed ? transferGas : `approximately ${transferGas} (Safe is undeployed; conservative allowance)`}` + '\n')
+    process.stdout.write(`Priority fee: ${formatUnits(priorityFeeWei, 9)} gwei` + '\n')
+    process.stdout.write(`Max fee per gas: ${formatUnits(maxFeePerGas, 9)} gwei` + '\n')
+    process.stdout.write(`Deployment L1 fee upper bound: ${formatEther(deployL1Fee)} ETH` + '\n')
+    process.stdout.write(`Transfer L1 fee upper bound: ${formatEther(transferL1Fee)} ETH` + '\n')
+    process.stdout.write(`Estimated deployment cost: ${formatEther(estimatedDeploymentCost)} ETH` + '\n')
+    process.stdout.write(`Estimated transfer cost: ${formatEther(estimatedTransferCost)} ETH` + '\n')
+    process.stdout.write(`Estimated total cost: ${formatEther(estimatedTotalCost)} ETH` + '\n')
 
     if (!options.send) {
-      console.log('Dry run only; no transaction was sent.')
+      process.stdout.write('Dry run only; no transaction was sent.' + '\n')
       return
     }
     if (options.confirm?.toLowerCase() !== safe.toLowerCase()) {
@@ -403,7 +411,7 @@ async function main () {
     }
 
     let deploymentHash
-    let deploymentReceipt
+    let deploymentCost = { l2: 0n, l1: 0n, total: 0n }
     if (!deployed) {
       const deploymentNonce = await provider.getTransactionCount(owner, 'pending')
       send.begin()
@@ -418,8 +426,9 @@ async function main () {
       })
       deploymentHash = acceptedHash(sent)
       send.noteHash(deploymentHash)
-      console.log(`Deployment transaction: ${deploymentHash}`)
-      deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs, send, owner, deploymentNonce)
+      process.stdout.write(`Deployment transaction: ${deploymentHash}` + '\n')
+      const deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs, send, owner, deploymentNonce)
+      deploymentCost = await receiptCost(provider, deploymentReceipt)
       send.finish(deploymentReceipt.status)
       requireStatusOne(deploymentReceipt, 'Safe deployment')
       let deployedCode = '0x'
@@ -448,9 +457,9 @@ async function main () {
     if (currentOwnerBalance < transferPreflightLimit) {
       throw new Error(`Insufficient owner ETH after Safe deployment for transfer; no transfer was sent and the Safe asset balance remains unchanged. Available ${formatEther(currentOwnerBalance)}, required ${formatEther(transferPreflightLimit)}`)
     }
-    console.log(`Pre-transfer gas estimate: ${exactTransferGasEstimate}; gas limit with 20% buffer: ${transferGasLimit}`)
-    console.log(`Pre-transfer L1 fee upper bound: ${formatEther(transferL1Fee)} ETH`)
-    console.log(`Pre-transfer estimated cost: ${formatEther(transferEstimatedCost)} ETH`)
+    process.stdout.write(`Pre-transfer gas estimate: ${exactTransferGasEstimate}; gas limit with 20% buffer: ${transferGasLimit}` + '\n')
+    process.stdout.write(`Pre-transfer L1 fee upper bound: ${formatEther(transferL1Fee)} ETH` + '\n')
+    process.stdout.write(`Pre-transfer estimated cost: ${formatEther(transferEstimatedCost)} ETH` + '\n')
     const transferNonce = await provider.getTransactionCount(owner, 'pending')
     send.begin()
     const transferSent = await ownerAccount.sendTransaction({
@@ -465,8 +474,9 @@ async function main () {
     })
     const transferHash = acceptedHash(transferSent)
     send.noteHash(transferHash)
-    console.log(`Transfer transaction: ${transferHash}`)
+    process.stdout.write(`Transfer transaction: ${transferHash}` + '\n')
     const transferReceipt = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs, send, owner, transferNonce)
+    const transferCost = await receiptCost(provider, transferReceipt)
     send.finish(transferReceipt.status)
     requireStatusOne(transferReceipt, 'Safe asset transfer')
 
@@ -479,24 +489,20 @@ async function main () {
     }
 
     const ownerEthAfter = await provider.getBalance(owner)
-    const deploymentCost = deploymentReceipt
-      ? await receiptCost(provider, deploymentHash)
-      : { l2: 0n, l1: 0n, total: 0n }
-    const transferCost = await receiptCost(provider, transferHash)
     const actualGasCost = deploymentCost.total + transferCost.total
     const ownerEthSpent = ownerEthBefore - ownerEthAfter
     const maximumExpectedCost = estimatedTotalCost + actualGasCost
     if (ownerEthSpent < actualGasCost || ownerEthSpent > maximumExpectedCost) {
       throw new Error(`Owner ETH spent ${formatEther(ownerEthSpent)}; expected between receipt cost ${formatEther(actualGasCost)} and ${formatEther(maximumExpectedCost)}`)
     }
-    if (!deploymentHash) console.log('Deployment transaction: already deployed')
-    console.log(`Safe ${options.native ? 'ETH' : 'token'} balance after: ${formatUnits(safeBalanceAfter, decimals)} (expected 0)`)
-    console.log(`Destination ${options.native ? 'ETH' : 'token'} balance after: ${formatUnits(destinationBalanceAfter, decimals)} (expected ${formatUnits(expectedDestinationBalance, decimals)})`)
-    console.log(`L2 gas cost: ${formatEther(deploymentCost.l2 + transferCost.l2)} ETH`)
-    console.log(`L1 data fee: ${formatEther(deploymentCost.l1 + transferCost.l1)} ETH`)
-    console.log(`Total receipt cost: ${formatEther(actualGasCost)} ETH`)
-    console.log(`Unreported difference: ${formatEther(ownerEthSpent - actualGasCost)} ETH`)
-    console.log(`Owner ETH spent: ${formatEther(ownerEthSpent)} ETH`)
+    if (!deploymentHash) process.stdout.write('Deployment transaction: already deployed' + '\n')
+    process.stdout.write(`Safe ${options.native ? 'ETH' : 'token'} balance after: ${formatUnits(safeBalanceAfter, decimals)} (expected 0)` + '\n')
+    process.stdout.write(`Destination ${options.native ? 'ETH' : 'token'} balance after: ${formatUnits(destinationBalanceAfter, decimals)} (expected ${formatUnits(expectedDestinationBalance, decimals)})` + '\n')
+    process.stdout.write(`L2 gas cost: ${formatEther(deploymentCost.l2 + transferCost.l2)} ETH` + '\n')
+    process.stdout.write(`L1 data fee: ${formatEther(deploymentCost.l1 + transferCost.l1)} ETH` + '\n')
+    process.stdout.write(`Total receipt cost: ${formatEther(actualGasCost)} ETH` + '\n')
+    process.stdout.write(`Unreported difference: ${formatEther(ownerEthSpent - actualGasCost)} ETH` + '\n')
+    process.stdout.write(`Owner ETH spent: ${formatEther(ownerEthSpent)} ETH` + '\n')
   } catch (error) {
     send.noteError(error)
     const notRun = error instanceof NotRunError || error instanceof AccountLockError

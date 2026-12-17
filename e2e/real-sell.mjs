@@ -24,7 +24,7 @@ import { chromium } from 'playwright'
 import { FAILED_STATES } from '../src/constants.js'
 import { numberText, parseNumbers } from '../src/json.js'
 import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
-import { isTransactionHash, profileHasAddress, readDfxJson, readDfxText } from './dfx-live-io.mjs'
+import { captureEvidenceImage, isAllowedAddress, isTransactionHash, ObservedResponseLengthError, operationStart, profileHasAddress, readAllowedAddresses, readDfxJson, readDfxText, shortenedTx, stopEvidenceScans } from './dfx-live-io.mjs'
 
 const require = createRequire(import.meta.url)
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -198,7 +198,7 @@ function parseArgs (args) {
   const valued = new Map([
     ['--seed-file', 'seedFile'], ['--asset', 'asset'],
     ['--rpc', 'rpc'], ['--bundler', 'bundler'], ['--account', 'account'], ['--lock', 'lock'], ['--out', 'out'],
-    ['--record', 'record'],
+    ['--record', 'record'], ['--safe-index', 'safeIndex'], ['--addresses-file', 'addressesFile'],
     ['--screenshots', 'screenshots'], ['--explorer', 'explorer'], ['--follow', 'follow']
   ])
   const seen = new Set()
@@ -221,6 +221,13 @@ function parseArgs (args) {
   if (!options.seedFile) throw new UsageError('Required argument missing: --seed-file <path>')
   if (!['USDT', 'ETH', 'all'].includes(options.asset)) throw new UsageError('--asset must be USDT, ETH or all')
   if (!['eoa', 'smart', 'all'].includes(options.account)) throw new UsageError('--account must be eoa, smart or all')
+  if (options.account !== 'eoa') {
+    if (!options.addressesFile) throw new UsageError('A Safe requires --addresses-file <path>')
+    if (!options.safeIndex || /\D/.test(options.safeIndex) || !Number.isSafeInteger(Number(options.safeIndex))) {
+      throw new UsageError('A Safe requires --safe-index <n> as a non-negative safe integer')
+    }
+    options.safeIndex = Number(options.safeIndex)
+  }
   if (options.send !== options.confirm) throw new UsageError('--send and --confirm are both required to send')
   if (!/^(?:0|[1-9]\d*)$/.test(options.follow) || Number(options.follow) > 240) throw new UsageError('--follow must be an integer from 0 to 240')
   options.follow = Number(options.follow)
@@ -250,7 +257,9 @@ function prepareScreenshots (dir) {
   }
 }
 
-async function screenshot (page, tools, asset, number, step, widget = false, tx, reloads, keep = [], matchesState) {
+async function screenshot (page, tools, asset, number, step, {
+  widget = false, tx, reloads, keep = [], matchesState, deadline = Infinity
+} = {}) {
   if (!tools.screenshots) return
   const ibans = tools.ibans.map(iban => compact(iban).toUpperCase())
   const found = await page.evaluate(({ values, keep }) => {
@@ -331,14 +340,17 @@ async function screenshot (page, tools, asset, number, step, widget = false, tx,
   if (widget && found.text && found.count === 0) throw new Error('IBAN is visible in widget text but no element is masked')
   if (found.coversEvidence) throw new Error(`The mask would cover the evidence on ${step}`)
   const filePath = resolve(tools.screenshots, `${tools.runId}-${tools.kind}-${asset}-${number}-${step}.png`)
-  await page.screenshot({
-    path: filePath,
+  const name = step === 'booking' ? 'booking' : tx ? 'explorer' : step
+  const kind = name === 'explorer' ? name : `hybrid-${name}`
+  const sha256 = await captureEvidenceImage(filePath, kind, () => page.screenshot({
+    type: 'png',
     mask: [page.locator('[data-iban-mask="true"]'), page.locator('input[name="iban"]')],
     maskColor: '#000000'
+  }), [asset, asset === 'USDT' ? USDT : undefined, tools.accountAddress, tx, ...keep], ibans, async () => {
+    if (matchesState && !await matchesState()) return false
+    return Date.now() < deadline
   })
-  if (matchesState && !await matchesState()) return
-  const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex')
-  const name = step === 'booking' ? 'booking' : tx ? 'explorer' : step
+  if (sha256 === undefined) return
   const shot = { step: name, file: basename(filePath), sha256, ...(tx ? { hash: tx } : {}) }
   emit({ step: 'screenshot', asset, ok: true, name, file: shot.file, sha256, ...(tx ? { hash: tx } : {}), ...(reloads === undefined ? {} : { reloads }) })
   return shot
@@ -372,7 +384,7 @@ async function screenshotExplorer (tools, asset, number, step, hash) {
         continue
       }
       if (Date.now() >= deadline) break
-      const shot = await screenshot(page, tools, asset, number, step, false, hash, reloads, [hash])
+      const shot = await screenshot(page, tools, asset, number, step, { tx: hash, reloads, keep: [hash], deadline })
       if (Date.now() >= deadline) break
       return shot
     }
@@ -530,12 +542,16 @@ function releaseLocks (onError) {
 }
 
 function installSignalHandlers () {
-  const onSignal = signal => {
+  let interrupted = false
+  const onSignal = async signal => {
+    if (interrupted) return
+    interrupted = true
+    try { await stopEvidenceScans() } catch { console.error('real-sell failed: evidence cleanup failed') }
     releaseLocks(() => console.error('real-sell failed: lock release failed'))
     process.exit(signal === 'SIGINT' ? 130 : 143)
   }
-  process.once('SIGINT', () => onSignal('SIGINT'))
-  process.once('SIGTERM', () => onSignal('SIGTERM'))
+  process.on('SIGINT', () => onSignal('SIGINT'))
+  process.on('SIGTERM', () => onSignal('SIGTERM'))
 }
 
 function takeLock (path) {
@@ -734,7 +750,9 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
         return
       }
       captures.push({ status: response.status(), request, body, amount: numberText(exact.amount), assetId: numberText(exact.asset?.id) })
-    })().catch(error => captures.push({ captureError: error.message }))
+    })().catch(error => captures.push({
+      captureError: error instanceof ObservedResponseLengthError ? error.message : 'a paymentInfos response could not be read'
+    }))
     pending.add(task)
     task.finally(() => pending.delete(task))
   })
@@ -745,7 +763,7 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
         const text = globalThis.document.body?.innerText || ''
         return text.includes('Add or select your IBAN') || text.includes('Payment Information')
       }, null, { timeout: 60_000 })
-      tools.caseShots.push(await screenshot(page, tools, spec.asset, '01', 'widget-loaded', true, undefined, undefined, []))
+      tools.caseShots.push(await screenshot(page, tools, spec.asset, '01', 'widget-loaded', { widget: true }))
     }
     let preselected = false
     if (!first) {
@@ -805,6 +823,8 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
     let rejected = null
     while (Date.now() <= deadline) {
       await beforePaymentDeadline(() => Promise.allSettled([...pending]))
+      const unreadable = captures.find(capture => capture.captureError)
+      if (unreadable) throw new Error(unreadable.captureError)
       const matches = captures.filter(capture => paymentCandidate(capture, ext, iban, spec))
       const latest = matches[matches.length - 1]
       if (latest) {
@@ -839,17 +859,19 @@ async function openSell (browser, sellUrl, iban, ext, spec, first, tools) {
       }
       await delay(Math.min(250, Math.max(0, deadline - Date.now())))
     }
-    if (!facts) throw rejected || new Error('No valid paymentInfos response with the deposit address visible')
+    if (!facts) throw rejected || new Error(captures.find(capture => capture.captureError)?.captureError ??
+      'No valid paymentInfos response with the deposit address visible')
     if (tools.screenshots) {
-      tools.caseShots.push(await beforePaymentDeadline(() => screenshot(page, tools, spec.asset, '02', 'payment-information', true, undefined, undefined, [facts.depositAddress])))
+      tools.caseShots.push(await beforePaymentDeadline(() => screenshot(page, tools, spec.asset, '02', 'payment-information', {
+        widget: true, keep: [facts.depositAddress], deadline
+      })))
     }
     const text = await beforePaymentDeadline(() => page.locator('body').innerText({ timeout: Math.max(1, deadline - Date.now()) }))
     await beforePaymentDeadline(() => context.close())
     contextClosed = true
     await beforePaymentDeadline(() => Promise.allSettled([...pending]))
-    if (captures.some(capture => capture.captureError != null)) {
-      throw new Error('a paymentInfos response could not be read')
-    }
+    const unreadable = captures.find(capture => capture.captureError)
+    if (unreadable) throw new Error(unreadable.captureError)
     const matches = captures.filter(capture => paymentCandidate(capture, ext, iban, spec))
     const latest = matches[matches.length - 1]
     let confirmedKey = null
@@ -1294,11 +1316,13 @@ function assertUserOperation (receipt, hash, safe) {
   if (matches.length !== 1 || matches[0].topics[2]?.toLowerCase() !== zeroPadValue(safe, 32).toLowerCase()) {
     throw new Error('Expected exactly one UserOperationEvent for the hash and Safe')
   }
-  const [, success, gasCost] = AbiCoder.defaultAbiCoder().decode(['uint256', 'bool', 'uint256', 'uint256'], matches[0].data)
+  const event = matches[0]
+  const start = operationStart(boundaries, event, BEFORE_EXECUTION_TOPIC,
+    log => Number.isSafeInteger(log.index) ? log.index : null, message => { throw new Error(message) })
+  const [, success, gasCost] = AbiCoder.defaultAbiCoder().decode(['uint256', 'bool', 'uint256', 'uint256'], event.data)
   state.send.finish(receipt.status)
   if (success !== true) throw new Error('UserOperationEvent success is false')
-  const end = matches[0].index
-  const start = boundaries.reduce((latest, log) => log.index < end ? Math.max(latest, log.index) : latest, -1)
+  const end = event.index
   const logs = receipt.logs.filter(log => log.index > start && log.index < end)
   return { gasCost, logs }
 }
@@ -1548,7 +1572,7 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
       const page = await beforeBookingDeadline(() => context.newPage())
       await beforeBookingDeadline(() => page.goto(`${APP}/tx/${encodeURIComponent(trimmed.uid)}?session=${encodeURIComponent(session)}&lang=en`,
         { timeout: Math.max(1, followDeadline - Date.now()) }))
-      const inputTx = (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
+      const inputTx = shortenedTx(hash)
       const waitForState = async () => {
         try {
           const handle = await page.waitForFunction(({ id, inputTx, states }) => {
@@ -1577,9 +1601,15 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
           finalEntry = await assertBookedModuleStatus(tools, session, hash, spec, ext, payment.currency, finalEntry, followDeadline)
         }
         let current = shown
-        const shot = await beforeBookingDeadline(() => screenshot(page, tools, spec.asset, '04', 'booking', true, hash, undefined, [String(trimmed.id), 'Sell', shown, inputTx], async () => {
-          current = await waitForState()
-          return current === shown
+        const shot = await beforeBookingDeadline(() => screenshot(page, tools, spec.asset, '04', 'booking', {
+          widget: true,
+          tx: hash,
+          keep: [String(trimmed.id), 'Sell', shown, inputTx],
+          matchesState: async () => {
+            current = await waitForState()
+            return current === shown
+          },
+          deadline: followDeadline
         }))
         if (current === shown) {
           tools.caseShots.push(shot)
@@ -1629,6 +1659,15 @@ async function runCase ({ spec, ext, session, payment, caseShots }, tools, evide
 async function main () {
   installSignalHandlers()
   const options = parseArgs(process.argv.slice(2))
+  const useSmart = options.account !== 'eoa'
+  let allowedAddresses
+  if (useSmart) {
+    try {
+      allowedAddresses = await readAllowedAddresses(options.addressesFile, 'sandbox')
+    } catch (error) {
+      throw new UsageError(error.message)
+    }
+  }
   rememberSecret(options.rpc)
   rememberSecret(options.bundler)
   const bundlerUrl = new URL(options.bundler)
@@ -1683,24 +1722,25 @@ async function main () {
   const usdt = new Contract(USDT, ERC20_ABI, state.provider)
   const cases = CASES.filter(spec => options.asset === 'all' || spec.asset === options.asset)
   const useEoa = options.account !== 'smart'
-  const useSmart = options.account !== 'eoa'
-  let smartAccount, smartAddress, smartFiat, smartIndex
+  let smartAccount, smartAddress, smartFiat
   if (useSmart) {
     state.account = 'smart'
-    await checkBundler(options.bundler)
-    smartIndex = randomInt(1_000_000, 2_000_000_000)
     const smartWdk = new WDK(seed)
       .registerWallet('sepolia', WalletManagerEvmErc4337, { chainId: 11155111, provider: options.rpc, bundlerUrl: options.bundler, safeModulesVersion: '0.3.0', useNativeCoins: true })
       .registerProtocol('sepolia', 'dfx', DfxProtocol, { environment: 'sandbox', network: 'sepolia' })
-    smartAccount = await smartWdk.getAccount('sepolia', smartIndex)
+    smartAccount = await smartWdk.getAccount('sepolia', options.safeIndex)
     smartAddress = getAddress(await smartAccount.getAddress())
+    if (!isAllowedAddress(allowedAddresses, smartAddress)) {
+      throw new NotRunError('not run: Safe account is not listed for sandbox in --addresses-file')
+    }
+    await checkBundler(options.bundler)
     if (options.send) {
       state.accountLocks.push(await acquireAccountLock({ chainId, account: smartAddress, script: 'real-sell.mjs' }))
     }
     smartFiat = smartAccount.getFiatProtocol('dfx')
     if (!(smartFiat instanceof DfxProtocol)) throw new Error('Safe DFX module is missing')
     if ((await state.provider.getCode(smartAddress)) !== '0x') throw new Error(`Safe ${smartAddress} already has code`)
-    emit({ step: 'safe-preflight', asset: null, ok: true, address: smartAddress, index: smartIndex, deployed: false })
+    emit({ step: 'safe-preflight', asset: null, ok: true, address: smartAddress, index: options.safeIndex, deployed: false })
   }
   state.account = 'eoa'
   if (options.send) {

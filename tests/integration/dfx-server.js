@@ -30,7 +30,7 @@ export async function startServer () {
   try {
     fixture = JSON.parse(await readFile(new URL('./fixtures/sandbox.json', import.meta.url), 'utf8'))
   } catch (cause) {
-    throw new Error('Missing or invalid sandbox recording. Run node tests/integration/record.js manually first.', { cause })
+    throw new Error('Missing or invalid sandbox recording. Run node tests/integration/record.js --seed-file <path> --addresses-file <path> manually first.', { cause })
   }
   const { responses } = fixture
   for (const key of ['asset', 'fiat', 'country', 'quoteBuy_fiatAmount', 'quoteBuy_cryptoAmount', 'quoteSell_fiatAmount', 'quoteSell_cryptoAmount', 'challenge', 'detail_uid', 'detail_external']) {

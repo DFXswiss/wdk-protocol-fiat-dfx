@@ -21,9 +21,11 @@ Two rules, from the canonical document, govern where a test belongs:
 
 The processing behind the DFX API — bank receipt, AML, liquidity, payout and booking — cannot be tested from this repository. The canonical document places that processing in the integration layer of `DFXswiss/backend`.
 
-Shared account locks live in `~/.wdk-protocol-fiat-dfx/locks` under the operating-system user's home directory, independent of `HOME`. If a send may have started, the run keeps its account locks until it reads the transaction receipt with status 0 or 1 tied to the EOA sender and the nonce read before sending, or decodes the event for the exact user-operation hash from a successful bundling receipt. Either event outcome is final. A purchase retains its account lock from the start of the validated URL write in the hybrid script or the widget flow in the wallet runner until the purchase passes verification. A run that exits with its locks held prints the recovery command and any known hashes or the pending purchase's external transaction ID. If a lock blocks a hybrid or wallet-UI run, use the reported lock path and any owner details to identify the previous run. Confirm it has stopped and check for pending account transactions and, for a smart account, pending bundler user operations. Check the DFX purchase status and bank transfer for a pending purchase. Once the operation is resolved, run `node e2e/account-lock.mjs --remove --chain-id <id> --account <address> --owner-pid <pid> --owner-started <iso> --confirm-stopped` from the repository root. The command removes the lock only if its PID and start time still match the owner named in the held-lock message.
+Shared account locks live in `~/.wdk-protocol-fiat-dfx/locks` under the operating-system user's home directory, independent of `HOME`. If a send may have started, the run keeps its account locks until it reads the transaction receipt with status 0 or 1 tied to the EOA sender and the nonce read before sending, or decodes the event for the exact user-operation hash from a successful bundling receipt. Either event outcome is final. Before the hybrid script writes the validated URL or the wallet runner starts the purchase flow, it saves the purchase's external ID in the account lock. The lock persists after a crash and continues to identify that purchase until successful verification or manual resolution. A run that exits with its locks held prints the recovery command and any known hashes or the pending purchase's external transaction ID. If a lock blocks a hybrid or wallet-UI run, use the reported lock path and any owner details to identify the previous run. Confirm it has stopped and check for pending account transactions and, for a smart account, pending bundler user operations. Check the DFX purchase status and bank transfer for a pending purchase. Once the operation is resolved, run `node e2e/account-lock.mjs --remove --chain-id <id> --account <address> --owner-pid <pid> --owner-started <iso> --confirm-stopped` from the repository root. The command still checks the owner's PID and start time. If the record shows a pending purchase, also pass `--purchase-resolved <external-id>` with the exact ID from the held-lock message after confirming that the purchase and bank transfer are resolved.
 
 Release and removal share the `<lockPath>.guard` file. If a crash leaves the guard in place, remove the guard by hand only after confirming that no run, release or removal is active. If the owner record cannot be read or the lock path holds a non-regular entry such as an older lock directory, inspect the entry and remove it by hand after the same checks for active runs and pending transactions or user operations.
+
+The wallet purchase runner syncs and publishes the pass record before clearing the pending purchase from its account lock. The hybrid purchase and sale scripts scan screenshots in private staging before keeping them. Hybrid sales using a Safe require an explicit account index and a matching sandbox allowlist entry before sign-in, including dry runs.
 
 ## Current state — measured
 
@@ -88,7 +90,7 @@ The requirement taken from the review on `DFXswiss/app` #1595: a real wallet wit
 
 Declarations live in [`docs/test-reality/`](docs/test-reality/), one JSON record per area. Each entry states the component, the status, the mechanism with file citations, what stands there in production, and one sentence for what a green run does not prove.
 
-`npm run docs:reality:check` checks those records. `npm run lint` runs it after `standard`. The checker is `scripts/test-reality/check.js` and `scripts/test-reality/lib.js`, copied unchanged from `DFXswiss/backend` `scripts/test-reality/` at `36dfb41`. This package is `"type": "module"`, so `scripts/test-reality/package.json` sets `"type": "commonjs"` and the two copied files stay byte-identical to that commit.
+`npm run docs:reality:check` checks those records. `npm run lint` runs it after `standard`. The checker comes from `DFXswiss/backend` `scripts/test-reality/` at `36dfb41`. The local `check.js` writes its CLI output directly to stdout. This package is `"type": "module"`, so `scripts/test-reality/package.json` sets `"type": "commonjs"` for the checker.
 
 A run whose fakes are not declared is an incomplete result.
 
@@ -115,7 +117,7 @@ npm run test:integration
 npm run test:coverage
 (cd e2e && node signature-diff.mjs)
 (cd e2e && node native-quotes.mjs)
-(cd e2e && DFX_ENV=sandbox node live-matrix.mjs --seed-file /path/to/seed.txt)
+(cd e2e && DFX_ENV=sandbox node live-matrix.mjs --seed-file /path/to/seed.txt --addresses-file /path/to/addresses.json)
 (cd e2e && npx --yes bare@1.34.1 bare-smoke.mjs)
 ```
 

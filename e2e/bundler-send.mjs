@@ -21,6 +21,7 @@ import {
 import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import { acquireAccountLock, AccountLockError, trackSend } from './account-lock.mjs'
+import { operationStart } from './dfx-live-io.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -29,6 +30,7 @@ class NotRunError extends Error {}
 const CHAIN_ID = 8453n
 const ENTRY_POINT = '0x0000000071727De22E5E9d8BAf0edAc6f37da032'
 const USER_OPERATION_EVENT = 'UserOperationEvent(bytes32,address,address,uint256,bool,uint256,uint256)'
+const BEFORE_EXECUTION_TOPIC = id('BeforeExecution()')
 const RECEIPT_TIMEOUT_MS = 180_000
 const RECEIPT_POLL_MS = 2_000
 const ERC20_ABI = [
@@ -269,15 +271,15 @@ function userOperationLog (txReceipt, userOpHash, safe) {
   const topic1 = userOpHash.toLowerCase()
   const topic2 = zeroPadValue(safe, 32).toLowerCase()
   const entryPoint = ENTRY_POINT.toLowerCase()
-  const matches = txReceipt.logs.filter(log => {
-    return log.address.toLowerCase() === entryPoint &&
-      log.topics[0]?.toLowerCase() === topic0 &&
-      log.topics[1]?.toLowerCase() === topic1 &&
-      log.topics[2]?.toLowerCase() === topic2
-  })
-  if (matches.length !== 1) {
+  const boundaries = txReceipt.logs.filter(log => log.address.toLowerCase() === entryPoint &&
+    [topic0, BEFORE_EXECUTION_TOPIC].includes(log.topics[0]?.toLowerCase()))
+  const matches = boundaries.filter(log => log.topics[0]?.toLowerCase() === topic0 &&
+    log.topics[1]?.toLowerCase() === topic1)
+  if (matches.length !== 1 || matches[0].topics[2]?.toLowerCase() !== topic2) {
     throw new Error(`Expected exactly one UserOperationEvent for ${userOpHash} from ${safe}, found ${matches.length}`)
   }
+  operationStart(boundaries, matches[0], BEFORE_EXECUTION_TOPIC,
+    log => Number.isSafeInteger(log.index) ? log.index : null, message => { throw new Error(message) })
   return coder.decode(['uint256', 'bool', 'uint256', 'uint256'], matches[0].data)
 }
 
@@ -389,22 +391,22 @@ async function main () {
       : await account.quoteTransfer({ token: options.token, recipient: options.to, amount })
     const fee = quotedFeeOf(quote)
 
-    console.log(`chainId: ${chainId}`)
-    console.log('Bundler: configured')
-    console.log(`Account: ${options.accountIndex}`)
-    console.log(`Safe: ${safe}`)
-    console.log(`Safe deployed: ${deployed ? 'yes' : 'no'}`)
-    console.log(options.native ? 'Asset: native ETH' : `Token: ${options.token}`)
-    console.log(`Safe asset balance: ${formatUnits(safeAssetBefore, decimals)}`)
-    console.log(`Safe ETH balance: ${formatEther(safeEthBefore)}`)
-    console.log(`EntryPoint balance: ${formatEther(entryPointBefore)} ETH`)
-    console.log(`Destination balance: ${formatUnits(recipientBefore, decimals)}`)
-    console.log(`Amount: ${formatUnits(amount, decimals)}`)
-    console.log(`Quoted fee: ${formatEther(fee)} ETH`)
-    if (options.all) console.log('A remainder stays in the Safe and as a balance in the EntryPoint.')
+    process.stdout.write(`chainId: ${chainId}` + '\n')
+    process.stdout.write('Bundler: configured' + '\n')
+    process.stdout.write(`Account: ${options.accountIndex}` + '\n')
+    process.stdout.write(`Safe: ${safe}` + '\n')
+    process.stdout.write(`Safe deployed: ${deployed ? 'yes' : 'no'}` + '\n')
+    process.stdout.write((options.native ? 'Asset: native ETH' : `Token: ${options.token}`) + '\n')
+    process.stdout.write(`Safe asset balance: ${formatUnits(safeAssetBefore, decimals)}` + '\n')
+    process.stdout.write(`Safe ETH balance: ${formatEther(safeEthBefore)}` + '\n')
+    process.stdout.write(`EntryPoint balance: ${formatEther(entryPointBefore)} ETH` + '\n')
+    process.stdout.write(`Destination balance: ${formatUnits(recipientBefore, decimals)}` + '\n')
+    process.stdout.write(`Amount: ${formatUnits(amount, decimals)}` + '\n')
+    process.stdout.write(`Quoted fee: ${formatEther(fee)} ETH` + '\n')
+    if (options.all) process.stdout.write('A remainder stays in the Safe and as a balance in the EntryPoint.' + '\n')
 
     if (!options.send) {
-      console.log('Dry run only; no user operation was sent.')
+      process.stdout.write('Dry run only; no user operation was sent.' + '\n')
       return
     }
     if (options.confirm?.toLowerCase() !== safe.toLowerCase()) {
@@ -433,7 +435,7 @@ async function main () {
     }
     const userOpHash = sent.hash
     send.noteHash(userOpHash)
-    console.log(`User operation: ${userOpHash}`)
+    process.stdout.write(`User operation: ${userOpHash}` + '\n')
     const userOpReceipt = await waitForUserOperation(account, userOpHash, send)
     // abstractionkit nests the Ethereum receipt; the user-operation object itself has no transactionHash.
     const txHash = userOpReceipt.receipt && userOpReceipt.receipt.transactionHash
@@ -482,15 +484,15 @@ async function main () {
       }
     }
 
-    console.log(`Transaction: ${txHash}`)
-    console.log(`Block: ${txReceipt.blockNumber}`)
-    console.log(`Actual gas cost: ${formatEther(actualGasCost)} ETH`)
-    console.log(`Safe ETH spent: ${formatEther(safeEthSpent)} ETH`)
-    console.log(`EntryPoint balance before: ${formatEther(entryPointBefore)} ETH`)
-    console.log(`EntryPoint balance after: ${formatEther(entryPointAfter)} ETH`)
-    console.log(`Safe balance after: ${formatUnits(safeAssetAfter, decimals)}`)
-    console.log(`Destination balance after: ${formatUnits(recipientAfter, decimals)}`)
-    console.log('result: ' + JSON.stringify({
+    process.stdout.write(`Transaction: ${txHash}` + '\n')
+    process.stdout.write(`Block: ${txReceipt.blockNumber}` + '\n')
+    process.stdout.write(`Actual gas cost: ${formatEther(actualGasCost)} ETH` + '\n')
+    process.stdout.write(`Safe ETH spent: ${formatEther(safeEthSpent)} ETH` + '\n')
+    process.stdout.write(`EntryPoint balance before: ${formatEther(entryPointBefore)} ETH` + '\n')
+    process.stdout.write(`EntryPoint balance after: ${formatEther(entryPointAfter)} ETH` + '\n')
+    process.stdout.write(`Safe balance after: ${formatUnits(safeAssetAfter, decimals)}` + '\n')
+    process.stdout.write(`Destination balance after: ${formatUnits(recipientAfter, decimals)}` + '\n')
+    process.stdout.write('result: ' + JSON.stringify({
       timestamp: new Date().toISOString(),
       safe,
       recipient: options.to,
@@ -507,7 +509,7 @@ async function main () {
       entryPointBalanceAfter: entryPointAfter.toString(),
       safeBalanceAfter: safeAssetAfter.toString(),
       recipientBalanceAfter: recipientAfter.toString()
-    }))
+    }) + '\n')
   } catch (error) {
     send.noteError(error)
     const notRun = error instanceof NotRunError || error instanceof AccountLockError

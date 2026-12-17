@@ -225,9 +225,10 @@
             "try {",
             "mkdirSync(debugDir, { mode: 0o700 })",
             "mkdirSync(testOutputDir, { mode: 0o700 })",
-            "const result = await runCapture('maestro', args, 'ignore', childEnv, outDir)"
+            "const kind = basename(file)",
+            "const result = await runCapture('maestro', args, 'ignore', {"
           ],
-          "span": 7,
+          "span": 8,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -435,19 +436,21 @@
       "component": "Bank transfer of the purchase",
       "status": "real — the account holder pays the purchase by bank transfer by hand while the runner waits",
       "statusKind": "real",
-      "mechanism": "[ref 0] marks the purchase pending before starting the widget flow. After the widget passes the asset and network assertions in [ref 2] and the exact EUR payment amount assertion in [ref 3], [ref 4] announces the wait for the account holder's bank transfer. [ref 1] keeps the new purchase row whose externalTransactionId is the id of this run. An incomplete purchase retains the account lock.",
+      "mechanism": "[ref 0] saves the purchase's external ID in the account lock before starting the widget flow. After the widget passes the asset and network assertions in [ref 2] and the exact EUR payment amount assertion in [ref 3], [ref 4] announces the wait for the account holder's bank transfer. [ref 1] keeps the new purchase row whose externalTransactionId is the id of this run. The runner syncs the private pass record and publishes it before clearing the pending purchase from the lock [ref 5]. Failures while the purchase is pending report that state and retain the account lock.",
       "insteadOf": "the wallet user's own bank transfer",
       "doesNotProve": "A green run does not prove that the purchase works with another bank, amount or transfer type than the one the account holder used.",
       "refs": [
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "send.beginPurchase(externalId)",
-            "flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {",
+            "send.beginPurchase(externalId, state.accountLock)",
+            "state.purchasePending = true",
+            "state.flow1Started = true",
+            "const flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {",
             "BUY_CENTS: String(options.fiatCents),",
             "BUY_EXT: externalId,"
           ],
-          "span": 4,
+          "span": 6,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -492,9 +495,27 @@
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "console.log(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR`)"
+            "process.stdout.write(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR` + '\\n')"
           ],
           "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (passing) await file.sync()",
+            "} finally {",
+            "await file.close()",
+            "}",
+            "if (passing) linkSync(stage, path)",
+            "if (body.result === 'pass' && state.purchasePending) {",
+            "try {",
+            "send.finishPurchase(state.accountLock)"
+          ],
+          "span": 8,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -508,7 +529,7 @@
       "component": "Evidence rehearsal",
       "status": "replay — read-only checks after sending, against a recorded production transaction",
       "statusKind": "mixed",
-      "mechanism": "The runner marks the record rehearsal [ref 0]. The protocol writer rejects a record that carries rehearsal or whose result is not pass [ref 1]. Balances in a rehearsal come from the archive RPC at block-1 and block.",
+      "mechanism": "The runner marks the record rehearsal [ref 0]. The protocol writer rejects a record that carries rehearsal or whose result is not pass [ref 1]. Balances in a rehearsal come from the archive RPC at block-1 and block. The runner installs signal handlers for rehearsal scans [ref 2] and removes private screenshot staging on interruption [ref 3].",
       "insteadOf": "a run that sends",
       "doesNotProve": "A rehearsal does not prove that the wallet can send or that DFX books a new transaction; it proves only that the checks after sending work on real transactions.",
       "refs": [
@@ -532,6 +553,32 @@
             "fail('rehearsal', 'record is a rehearsal or not a passing run')"
           ],
           "span": 3,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (options.send || options.rehearse) installSignalHandlers()",
+            "if (options.send) takeLock(simulatorLockPath())"
+          ],
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "async function discardScreenshotStaging () {",
+            "try { await stopEvidenceScans() } catch (error) { cleanupWarning(error) }",
+            "if (state.shotDir) {",
+            "try { rmSync(state.shotDir, { recursive: true, force: true }) } catch (error) { cleanupWarning(error) }"
+          ],
+          "span": 4,
           "style": {
             "kind": "abs",
             "backtick": true

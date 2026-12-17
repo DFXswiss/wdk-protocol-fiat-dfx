@@ -2,20 +2,26 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { mkdir, writeFile } from 'node:fs/promises'
+import { parseArgs } from 'node:util'
 import { NoSuchElementError } from '@tetherto/wdk-wallet/protocols'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import DfxProtocol from '../../index.js'
-import { readDfxText, readSigningSeed } from '../../e2e/dfx-live-io.mjs'
+import { isAllowedAddress, readAllowedAddresses, readDfxText, readSigningSeed } from '../../e2e/dfx-live-io.mjs'
 import { ADDRESS_PLACEHOLDER, CONFIG, EXTERNAL_TRANSACTION_ID, PAIR, UID } from './helpers.js'
 
-const [flag, path, ...extra] = process.argv.slice(2)
-if (flag !== '--seed-file' || !path || path.startsWith('--') || extra.length !== 0) {
-  console.error('Usage: node tests/integration/record.js --seed-file <path>')
+let cli
+try {
+  cli = parseArgs({ options: { 'seed-file': { type: 'string' }, 'addresses-file': { type: 'string' } }, tokens: true })
+  if (!cli.values['seed-file'] || !cli.values['addresses-file'] || cli.tokens.length !== 2) throw new Error()
+} catch {
+  console.error('Usage: node tests/integration/record.js --seed-file <path> --addresses-file <path>')
   process.exit(2)
 }
 let seed
+let addresses
 try {
-  seed = await readSigningSeed(path)
+  seed = await readSigningSeed(cli.values['seed-file'])
+  addresses = await readAllowedAddresses(cli.values['addresses-file'], CONFIG.environment)
 } catch (error) {
   console.error(error.message)
   process.exit(2)
@@ -74,6 +80,17 @@ try {
 }
 try {
   accountAddress = await account.getAddress()
+  if (!isAllowedAddress(addresses, accountAddress)) {
+    console.error(`not run: ${CONFIG.network} account is not listed for ${CONFIG.environment} in --addresses-file`)
+    process.exitCode = 3
+  } else {
+    await record()
+  }
+} finally {
+  account.dispose()
+}
+
+async function record () {
   await protocol.getSupportedCryptoAssets()
   await protocol.getSupportedFiatCurrencies()
   await protocol.getSupportedCountries()
@@ -102,6 +119,4 @@ try {
   }
   await mkdir(new URL('./fixtures/', import.meta.url), { recursive: true })
   await writeFile(new URL('./fixtures/sandbox.json', import.meta.url), output)
-} finally {
-  account.dispose()
 }

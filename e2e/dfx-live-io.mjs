@@ -1,13 +1,213 @@
 // Copyright 2026 DFX AG
 // SPDX-License-Identifier: Apache-2.0
 
-import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { execFile } from 'node:child_process'
+import { createHash } from 'node:crypto'
+import { constants, mkdtempSync, rmSync } from 'node:fs'
+import { link, open, readFile, writeFile } from 'node:fs/promises'
+import { dirname, join } from 'node:path'
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+const NUMBER_TOKEN = /^[+-]?\p{Sc}?(?:\d+(?:[.,'’]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?[%\p{Sc}]?$/u
+const DATE_TOKEN = /^(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4})(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i
+const TIME_TOKEN = /^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:am|pm|z)?$/i
+const HEX_PART = /^(?:0x)?[\da-f]+$/i
+const RUN_HEX_VALUE = /^0x(?:[\da-f]{40}|[\da-f]{64})$/i
+const IBAN_SHAPED = /[a-z]{2}\d{2}[a-z0-9]{11,30}/i
+const PUNCTUATION_OR_SYMBOL = /[\p{P}\p{S}]/u
+const TRUNCATION = /\.{2,3}|…/u
+// Keep ellipses between potential hash fragments together for the hex check.
+const EVIDENCE_PARTS = /[^\p{P}\p{S}]+(?:(?:\.{2,3}|…)[^\p{P}\p{S}]+)*/gu
+const stagedEvidence = new Set()
+const activeScanners = new Map()
+let evidenceInterrupted = false
+
+export class ObservedResponseLengthError extends Error {}
+
+function screenshotKind (file) {
+  if (/^explorer-[a-f0-9]{10}\.png$/.test(file)) return 'explorer'
+  if (/^booking-[A-Za-z0-9_-]{1,128}\.png$/.test(file)) return 'booking'
+  if (/^(?:buy-widget-open|sell-widget-open|send-review|send-success|send-rejected)\.png$/.test(file)) return file.slice(0, -4)
+  return 'unknown'
+}
+
+export function shortenedTx (hash) {
+  return (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
+}
+
+function evidenceValues (values) {
+  const allowed = new Set()
+  for (const value of values) {
+    if (typeof value !== 'string' && typeof value !== 'number' && typeof value !== 'bigint') continue
+    const text = String(value).toLowerCase()
+    if (text === '') continue
+    allowed.add(text)
+    for (const part of text.split(PUNCTUATION_OR_SYMBOL)) {
+      if (part) allowed.add(part)
+    }
+    if (RUN_HEX_VALUE.test(text)) {
+      allowed.add(shortenedTx(text))
+      for (const prefix of [6, 8, 10, 12]) {
+        for (const suffix of [4, 6, 8]) {
+          allowed.add(`${text.slice(0, prefix)}...${text.slice(-suffix)}`)
+          allowed.add(`${text.slice(0, prefix)}…${text.slice(-suffix)}`)
+        }
+      }
+    }
+  }
+  return allowed
+}
+
+function isHexEvidence (part, words) {
+  if (!/\d/.test(part)) return false
+  const isHex = value => HEX_PART.test(value.replace(/o/gi, '0'))
+  return part.toLowerCase().split(TRUNCATION).every(piece =>
+    isHex(piece) || words.some(word => piece.startsWith(word) && isHex(piece.slice(word.length))))
+}
+
+function matchesRunHex (part, hexValues, { forIbanCheck = false } = {}) {
+  if (!/\d/.test(part)) return false
+  const normal = part.toLowerCase().replace(/^[@©]/u, '').replace(/o/g, '0').replace(/^x/, '0x')
+  if (normal.length < 4 || TRUNCATION.test(normal)) return false
+  if (forIbanCheck && (normal.length < 8 || !/0x|[a-f]/.test(normal))) return false
+  const maxDifferences = normal.length < 8 ? 0 : Math.floor(normal.length / 5)
+  const matchesAt = (value, offset) => {
+    let differences = 0
+    for (let i = 0; i < normal.length; i++) {
+      if (value[offset + i] === normal[i]) continue
+      differences++
+      if (differences > maxDifferences) return false
+    }
+    return true
+  }
+  return hexValues.some(value => normal.length <= value.length &&
+    (matchesAt(value, 0) || matchesAt(value, value.length - normal.length)))
+}
+
+function tokenClass (token) {
+  if (/^\p{L}+$/u.test(token)) return 'letters'
+  if (/^\p{N}+$/u.test(token)) return 'numbers'
+  if (/^[\p{L}\p{N}]+$/u.test(token)) return 'letters and numbers'
+  if (/^[\p{P}\p{S}]+$/u.test(token)) return 'punctuation or symbols'
+  return 'mixed characters'
+}
+
+export async function assertEvidenceImage (file, source, values, run, fail, iban = '', kind = screenshotKind(file)) {
+  let words
+  let ocr
+  let barcode
+  try {
+    const vocabulary = JSON.parse(await readFile(new URL('./wallet-ui/ocr-allowlist.json', import.meta.url), 'utf8'))
+    words = vocabulary[kind]
+    if (!Array.isArray(words)) throw new Error()
+    ocr = await run('tesseract', [source, '-'])
+    barcode = await run('zbarimg', ['--quiet', '--raw', source])
+  } catch {
+    fail(`${kind}: screenshot vocabulary or scanners unavailable`)
+  }
+  if (ocr.code !== 0 || (barcode.code !== 0 && barcode.code !== 4)) fail(`${kind}: screenshot scanners could not read the image`)
+  if (barcode.code === 0 || barcode.stdout.length > 0) fail(`${kind}: scannable code refused`)
+  const runValues = evidenceValues(values)
+  const hexValues = values.filter(value => typeof value === 'string' && RUN_HEX_VALUE.test(value)).map(value => value.toLowerCase())
+  const isRunValue = part => runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues)
+  const tokens = ocr.stdout.match(/\S+/gu) ?? []
+  if (tokens.length === 0) fail(`${kind}: screenshot OCR returned no tokens`)
+  if (kind !== 'explorer') {
+    const omitFromIbanCheck = part => !/^\d+$/.test(part) &&
+      (runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))
+    const remaining = tokens.map(token => token.replace(EVIDENCE_PARTS, part => {
+      if (omitFromIbanCheck(part)) return ''
+      if (!TRUNCATION.test(part)) return part
+      return part.split(TRUNCATION).map(piece => omitFromIbanCheck(piece) ? '' : piece).join('…')
+    })).join('')
+    if (IBAN_SHAPED.test(remaining)) fail(`${kind}: IBAN-shaped text`)
+  }
+  const compactOcr = tokens.join('').replace(/[\p{P}\p{S}]/gu, '').toUpperCase()
+  for (const value of [iban].flat()) {
+    const tail = value.replace(/\s/gu, '').toUpperCase().slice(-8)
+    if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)}`)
+  }
+  const permitted = part => words.includes(part.toLowerCase()) || /^\d+$/.test(part) || /^\p{L}{1,3}$/u.test(part) ||
+    (kind === 'explorer' && /^[\p{L}\p{N}]+$/u.test(part)) || isHexEvidence(part, words) || isRunValue(part)
+  for (const token of tokens) {
+    if (NUMBER_TOKEN.test(token) || DATE_TOKEN.test(token) || TIME_TOKEN.test(token)) continue
+    for (const part of token.match(EVIDENCE_PARTS) ?? []) {
+      if (permitted(part)) continue
+      for (const piece of part.split(TRUNCATION)) {
+        if (!permitted(piece)) fail(`${kind}: refused OCR token with ${tokenClass(piece)}`)
+      }
+    }
+  }
+}
+
+export function scanEvidenceImage (command, args) {
+  if (evidenceInterrupted) return Promise.reject(new Error('Evidence scan interrupted'))
+  return new Promise((resolve, reject) => {
+    const child = execFile(command, args, { timeout: 60_000, killSignal: 'SIGKILL', maxBuffer: 16 * 1024 * 1024 }, (error, stdout) => {
+      if (error && typeof error.code !== 'number') reject(error)
+      else resolve({ code: error?.code ?? 0, stdout })
+    })
+    const exited = new Promise(resolveExit => {
+      child.once('exit', resolveExit)
+      child.once('error', resolveExit)
+    })
+    activeScanners.set(child, exited)
+    void exited.then(() => activeScanners.delete(child))
+  })
+}
+
+export function createEvidenceStage (parent) {
+  if (evidenceInterrupted) throw new Error('Evidence scan interrupted')
+  const stage = mkdtempSync(join(parent, '.evidence-'))
+  stagedEvidence.add(stage)
+  return stage
+}
+
+export function discardEvidenceStage (stage) {
+  if (!stagedEvidence.has(stage)) return
+  rmSync(stage, { recursive: true, force: true })
+  stagedEvidence.delete(stage)
+}
+
+export async function stopEvidenceScans () {
+  evidenceInterrupted = true
+  const scanners = [...activeScanners]
+  try {
+    for (const [child] of scanners) child.kill('SIGKILL')
+    await Promise.all(scanners.map(([, exited]) => exited))
+  } finally {
+    for (const stage of stagedEvidence) discardEvidenceStage(stage)
+  }
+}
+
+export async function captureEvidenceImage (file, kind, capture, values, iban, accept = () => true) {
+  const stage = createEvidenceStage(dirname(file))
+  try {
+    const source = join(stage, 'capture.png')
+    const bytes = await capture()
+    if (evidenceInterrupted) return
+    await writeFile(source, bytes, { flag: 'wx', mode: 0o600 })
+    await assertEvidenceImage(file, source, values, scanEvidenceImage, message => { throw new Error(message) }, iban, kind)
+    if (!await accept() || evidenceInterrupted) return
+    const sha256 = createHash('sha256').update(bytes).digest('hex')
+    await link(source, file)
+    return sha256
+  } finally {
+    discardEvidenceStage(stage)
+  }
+}
 
 export async function readDfxText (response) {
   if (typeof response.body === 'function') {
+    const headers = typeof response.headers === 'function' ? response.headers() : undefined
+    const length = headers?.['content-length']
+    if (typeof length !== 'string' || length === '' || /[^0-9]/.test(length) || Number(length) > MAX_RESPONSE_BYTES) {
+      throw new ObservedResponseLengthError('Observed DFX response requires a decimal content-length of at most 8 MiB')
+    }
+    const encoding = headers?.['content-encoding']
+    if (encoding !== undefined && (typeof encoding !== 'string' || encoding.trim().toLowerCase() !== 'identity')) {
+      throw new ObservedResponseLengthError('Observed DFX response requires absent or identity content-encoding')
+    }
     const body = await response.body()
     if (body.byteLength > MAX_RESPONSE_BYTES) throw new Error('DFX response exceeded 8 MiB')
     return body.toString('utf8')
@@ -42,20 +242,39 @@ export async function readDfxJson (response) {
   }
 }
 
-export async function readSigningSeed (path) {
+async function readPrivateText (path, option) {
   let file
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const stat = await file.stat()
     const mode = stat.mode & 0o7777
     if (!stat.isFile() || stat.uid !== process.getuid() || (mode !== 0o600 && mode !== 0o400)) throw new Error()
-    const seed = (await file.readFile('utf8')).trim()
-    if (!seed) throw new Error()
-    return seed
+    const text = (await file.readFile('utf8')).trim()
+    if (!text) throw new Error()
+    return text
   } catch {
-    throw new Error('--seed-file must be a non-empty regular file owned by the current user with mode 0600 or 0400 and must not be a symlink')
+    throw new Error(`${option} must be a non-empty regular file owned by the current user with mode 0600 or 0400 and must not be a symlink`)
   } finally {
     if (file) await file.close().catch(() => {})
+  }
+}
+
+export function readSigningSeed (path) {
+  return readPrivateText(path, '--seed-file')
+}
+
+export async function readAllowedAddresses (path, environment) {
+  const text = await readPrivateText(path, '--addresses-file')
+  try {
+    const file = JSON.parse(text)
+    if (!file || typeof file !== 'object' || Array.isArray(file) || !Object.hasOwn(file, environment) ||
+        Object.values(file).some(addresses => !Array.isArray(addresses) ||
+          addresses.some(address => typeof address !== 'string' || !address || address.trim() !== address))) {
+      throw new Error()
+    }
+    return file[environment]
+  } catch {
+    throw new Error(`--addresses-file must list addresses in a JSON array for ${environment}`)
   }
 }
 
@@ -63,10 +282,35 @@ export function isTransactionHash (value) {
   return typeof value === 'string' && value.length === 66 && /^0x[0-9a-fA-F]{64}$/.test(value)
 }
 
-export function profileHasAddress (profile, expected) {
+export function operationStart (boundaries, event, beforeExecutionTopic, readIndex, fail) {
+  let previous
+  let start
+  if (boundaries[0]?.topics[0]?.toLowerCase() !== beforeExecutionTopic) {
+    fail('EntryPoint BeforeExecution is missing before the first UserOperationEvent')
+  }
+  for (const log of boundaries) {
+    const index = readIndex(log)
+    if (index == null || index < 0 || (previous !== undefined && index <= previous)) {
+      fail('EntryPoint boundary logs are missing indices or are out of order')
+    }
+    if (log === event) start = previous
+    previous = index
+  }
+  return start
+}
+
+function sameAddress (value, expected) {
   const evm = /^0x[0-9a-fA-F]{40}$/
-  const same = value => typeof value === 'string' &&
+  return typeof value === 'string' && typeof expected === 'string' &&
     (evm.test(expected) && evm.test(value) ? value.toLowerCase() === expected.toLowerCase() : value === expected)
+}
+
+export function isAllowedAddress (addresses, expected) {
+  return addresses.some(address => sameAddress(address, expected))
+}
+
+export function profileHasAddress (profile, expected) {
+  const same = value => sameAddress(value, expected)
   return same(profile?.activeAddress?.address) ||
     (Array.isArray(profile?.addresses) && profile.addresses.some(entry => same(entry?.address)))
 }

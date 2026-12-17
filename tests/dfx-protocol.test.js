@@ -240,6 +240,16 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
   const EXTERNAL_ID_MESSAGE = 'externalTransactionId must contain 1–256 characters from A-Z, a-z, 0-9, dot (.), underscore (_), colon (:) and hyphen (-)'
 
   function tradeCases (METHOD) {
+    test.each([
+      [METHOD, { config: { network: null } }, 'network must be a non-empty string'],
+      [METHOD, { cryptoAsset: 42 }, 'cryptoAsset must be a string'],
+      [METHOD, { fiatCurrency: ['EUR'] }, 'fiatCurrency must be a string']
+    ])('%s rejects an invalid string input %# before HTTP', async (CASE_METHOD, overrides, MESSAGE) => {
+      const { protocol } = setup({ network: 'ethereum' })
+      await failure(protocol[CASE_METHOD]({ ...OPTIONS, ...overrides }), ValueError, MESSAGE)
+      expectInteractions([])
+    })
+
     const EXPECTATIONS = {
       buy: { signatures: [[challengeMessage(DUMMY_ADDRESS)]], addresses: [[]], result: widget('buy'), requests: ETH_WIDGET_REQUESTS },
       sell: { signatures: [[challengeMessage(DUMMY_ADDRESS)]], addresses: [[]], result: widget('sell'), requests: ETH_WIDGET_REQUESTS },
@@ -424,6 +434,13 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
   }
 
   function widgetCases (METHOD) {
+    test.each([METHOD])('%s rejects an array containing the account address', async CASE_METHOD => {
+      const { protocol } = setup({ network: 'ethereum' })
+      const FIELD = CASE_METHOD === 'buy' ? 'recipient' : 'refundAddress'
+      await failure(protocol[CASE_METHOD]({ ...OPTIONS, [FIELD]: [DUMMY_ADDRESS] }), ValueError, `${FIELD} must match the account address`)
+      expectInteractions(CATALOG_REQUESTS, [], [[]])
+    })
+
     test.each(['Ethereum', 'Sepolia', 'BinanceSmartChain', 'Optimism', 'Arbitrum', 'Polygon', 'Base', 'Haqq', 'Gnosis', 'Plasma', 'Citrea', 'CitreaTestnet'])(
       '%s submits the account address when the signature recovers elsewhere', async NETWORK => {
         const { protocol } = ownerSetup(NETWORK.toUpperCase())
@@ -856,7 +873,7 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     })
 
     test.each(['network', 'wallet', 'publicKey', 'language'].flatMap(FIELD =>
-      ['', '  '].map(VALUE => [FIELD, VALUE])
+      ['', '  ', null, 42, [], {}].map(VALUE => [FIELD, VALUE])
     ))('rejects invalid constructor string %s case %#', (FIELD, VALUE) => {
       failureSync(() => new DfxProtocol(undefined, { [FIELD]: VALUE }), ValueError, `${FIELD} must be a non-empty string`)
       expectInteractions([])
@@ -1946,6 +1963,12 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     })
 
     test.each(['', '   '])('rejects an empty transaction UID', async TRANSACTION_UID => {
+      const { protocol } = setup()
+      await failure(protocol.getTransactionDetail(TRANSACTION_UID), ValueError, 'txId must be a non-empty UID')
+      expectInteractions([])
+    })
+
+    test.each([...NON_STRING_EXTERNAL_IDS, ['123']].map(UID => [UID]))('rejects a non-string transaction UID before HTTP %#', async TRANSACTION_UID => {
       const { protocol } = setup()
       await failure(protocol.getTransactionDetail(TRANSACTION_UID), ValueError, 'txId must be a non-empty UID')
       expectInteractions([])

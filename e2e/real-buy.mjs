@@ -19,7 +19,7 @@ import { Contract, JsonRpcProvider, getAddress, id, parseUnits, zeroPadValue } f
 import { chromium } from 'playwright'
 import { numberText, parseNumbers } from '../src/json.js'
 import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
-import { isTransactionHash, readDfxJson, readDfxText } from './dfx-live-io.mjs'
+import { captureEvidenceImage, isTransactionHash, readDfxJson, readDfxText, stopEvidenceScans } from './dfx-live-io.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -188,9 +188,9 @@ async function screenshotExplorer (options, runId, hash) {
       }
       if (Date.now() >= deadline) break
       const filePath = resolve(options.screenshots, `${runId}-buy-${options.asset}-explorer.png`)
-      await page.screenshot({ path: filePath })
-      if (Date.now() >= deadline) break
-      const sha256 = createHash('sha256').update(readFileSync(filePath)).digest('hex')
+      const sha256 = await captureEvidenceImage(filePath, 'explorer', () => page.screenshot({ type: 'png' }),
+        [hash], '', () => Date.now() < deadline)
+      if (sha256 === undefined) break
       const shot = { step: 'explorer', file: basename(filePath), sha256, hash }
       emit({ step: 'screenshot', name: shot.step, file: shot.file, sha256, hash })
       return shot
@@ -236,12 +236,16 @@ function releaseLocks (onError) {
 }
 
 function installSignalHandlers () {
-  const onSignal = signal => {
+  let interrupted = false
+  const onSignal = async signal => {
+    if (interrupted) return
+    interrupted = true
+    try { await stopEvidenceScans() } catch { console.error('real-buy failed: evidence cleanup failed') }
     releaseLocks(() => console.error('real-buy failed: lock release failed'))
     process.exit(signal === 'SIGINT' ? 130 : 143)
   }
-  process.once('SIGINT', () => onSignal('SIGINT'))
-  process.once('SIGTERM', () => onSignal('SIGTERM'))
+  process.on('SIGINT', () => onSignal('SIGINT'))
+  process.on('SIGTERM', () => onSignal('SIGTERM'))
 }
 
 function takeLock (path) {
@@ -554,7 +558,7 @@ async function main () {
     session = url.searchParams.get('session')
     if (session) secrets.push(session, encodeURIComponent(session))
     if (url.origin !== 'https://app.dfx.swiss' || url.pathname !== '/buy' || url.searchParams.get('external-transaction-id') !== externalId || !session || url.searchParams.get('asset-in') !== 'EUR' || url.searchParams.get('asset-out') !== options.asset || url.searchParams.get('blockchain') !== 'Base' || amountInUnits(url.searchParams.get('amount-in'), 2) !== fiatAmount) throw new Error('Buy URL failed validation')
-    purchase.beginPurchase(externalId)
+    purchase.beginPurchase(externalId, state.accountLock)
     await urlFile.writeFile(result.buyUrl + '\n')
     await urlFile.sync()
   } finally { await urlFile.close() }
@@ -653,7 +657,7 @@ async function main () {
     }]
   }
   await writeRecord(options.record, record)
-  purchase.finishPurchase()
+  purchase.finishPurchase(state.accountLock)
   emit({ step: 'verified', hash: backend.outputTxId, block: receipt.blockNumber, priorBalance: prior, afterBalance: after, amount, record: options.record })
 }
 

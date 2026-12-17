@@ -10,7 +10,7 @@
 // Without --send, only the preflight runs and the app is not driven.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomInt } from 'node:crypto'
-import { closeSync, constants, copyFileSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
+import { closeSync, constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -25,7 +25,7 @@ import { chromium } from 'playwright'
 import { FAILED_STATES } from '../../src/constants.js'
 import { numberText, parseNumbers } from '../../src/json.js'
 import { acquireAccountLock, AccountLockError, simulatorLockPath, trackSend } from '../account-lock.mjs'
-import { isTransactionHash, readDfxJson, readDfxText } from '../dfx-live-io.mjs'
+import { assertEvidenceImage, isTransactionHash, operationStart, readDfxJson, readDfxText, shortenedTx, stopEvidenceScans } from '../dfx-live-io.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const flowDir = fileURLToPath(new URL('./flow', import.meta.url))
@@ -88,6 +88,15 @@ const PRODUCTION_IBAN_LABEL = 'account holder\'s active bank account (not record
 const FLOW_SHOTS = ['sell-widget-open.png', 'send-review.png', 'send-success.png']
 const REJECT_FLOW_SHOTS = ['sell-widget-open.png', 'send-review.png', 'send-rejected.png']
 const BUY_FLOW_SHOTS = ['buy-widget-open.png']
+const HELPER_TIMEOUT = 60_000
+const FLOW_TIMEOUTS = {
+  'buy-1-widget.yaml': 450_000,
+  'sell-1-widget.yaml': 720_000,
+  'sell-1-widget-saved-iban.yaml': 720_000,
+  'sell-2-send.yaml': 360_000,
+  'sell-2-reject.yaml': 210_000,
+  'cleanup.yaml': 120_000
+}
 // Short transaction id in explorer-<hash>.png: 10 hex digits, no 0x prefix.
 const HASH_SHORT = 10
 const SALE_RECORD_FIELDS = [
@@ -235,12 +244,13 @@ const state = {
   fiat: null,
   session: '',
   saleIban: '',
+  purchasePending: false,
   flow1Started: false,
   cleanupAttempted: false,
   cleanupPromise: null,
   releasePromise: null,
-  child: null,
-  maestroChildren: new Set(),
+  children: new Set(),
+  runDeadline: Infinity,
   interrupted: false,
   signalExitCode: null,
   signalPromise: null,
@@ -321,7 +331,8 @@ function assertTrackedInputs (head) {
   }
   const inputs = new Set([
     'e2e/wallet-ui/run-sale.mjs', 'e2e/wallet-ui/write-protocol.mjs', 'e2e/wallet-ui/build.sh',
-    'e2e/wallet-ui/starter.patch', 'e2e/account-lock.mjs', 'e2e/package.json', 'e2e/package-lock.json',
+    'e2e/wallet-ui/starter.patch', 'e2e/account-lock.mjs', 'e2e/dfx-live-io.mjs',
+    'e2e/wallet-ui/ocr-allowlist.json', 'e2e/package.json', 'e2e/package-lock.json',
     ...git(['ls-tree', '-r', '--name-only', '-z', head, '--', 'e2e/wallet-ui/flow']).split('\0').filter(Boolean),
     ...flowEntries
       .filter(entry => !entry.isDirectory()).map(entry => relative(repoRoot, join(entry.parentPath, entry.name)))
@@ -335,47 +346,63 @@ function assertTrackedInputs (head) {
   }
 }
 
-function runCapture (command, args, stdinMode, env, outDir) {
+function runCapture (command, args, stdinMode, { env, outDir, timeout = HELPER_TIMEOUT, deadline = state.runDeadline } = {}) {
   if (state.forceExitPromise) return Promise.reject(new CheckError('interrupted', 'interrupted during cleanup'))
+  const stopAt = Math.min(Date.now() + timeout, deadline)
+  const remaining = stopAt - Date.now()
+  const timeoutError = () => new CheckError('helper-timeout', `${command} exceeded its process deadline`)
+  if (remaining <= 0) return Promise.reject(timeoutError())
   const stdin = stdinMode === 'empty' || Buffer.isBuffer(stdinMode) ? 'pipe' : 'ignore'
-  const detached = command === 'maestro'
   return new Promise((resolve, reject) => {
     let child
-    let settled = false
-    const finish = (handler, value) => {
-      if (settled) return
-      settled = true
-      handler(value)
-    }
     try {
-      const options = { stdio: [stdin, 'pipe', 'pipe'], detached }
+      const options = { stdio: [stdin, 'pipe', 'pipe'], detached: true }
       if (env) options.env = env
       child = spawn(command, args, options)
     } catch (error) {
       reject(error)
       return
     }
-    const subprocess = { child, detached, outDir }
-    state.child = subprocess
-    if (detached) state.maestroChildren.add(subprocess)
-    if (stdinMode === 'empty') child.stdin.end()
-    if (Buffer.isBuffer(stdinMode)) {
-      child.stdin.on('error', error => finish(reject, error))
-      child.stdin.end(stdinMode)
+    const subprocess = { child, outDir }
+    state.children.add(subprocess)
+    let expired = false
+    let failure
+    const expire = async () => {
+      expired = true
+      try {
+        signalGroup(child, 'SIGTERM')
+        await delay(5_000)
+        const pending = state.children.has(subprocess) ? new Set([subprocess]) : new Set()
+        if (pending.size) {
+          warnUnclosedChildren(await signalChildrenAndWait(pending, 'SIGKILL', 5_000))
+        } else {
+          signalGroup(child, 'SIGKILL')
+        }
+      } finally {
+        child.stdin?.destroy()
+        child.stdout.destroy()
+        child.stderr.destroy()
+        child.unref()
+        state.children.delete(subprocess)
+        reject(timeoutError())
+      }
+    }
+    const timer = setTimeout(expire, Math.max(0, stopAt - Date.now()))
+    if (stdin === 'pipe') {
+      child.stdin.on('error', error => { failure = error })
+      child.stdin.end(stdinMode === 'empty' ? undefined : stdinMode)
     }
     const out = []
     child.stdout.on('data', chunk => out.push(chunk))
     child.stderr.on('data', () => {})
-    child.on('error', error => {
-      finish(reject, error)
-    })
+    child.on('error', error => { failure = error })
     child.on('close', code => {
-      if (detached) state.maestroChildren.delete(subprocess)
-      if (state.child === subprocess) state.child = null
-      finish(resolve, {
-        code,
-        stdout: Buffer.concat(out).toString('utf8')
-      })
+      state.children.delete(subprocess)
+      if (expired) return
+      clearTimeout(timer)
+      if (Date.now() >= stopAt) void expire()
+      else if (failure) reject(failure)
+      else resolve({ code, stdout: Buffer.concat(out).toString('utf8') })
     })
   })
 }
@@ -387,6 +414,8 @@ function captureSync (command, args) {
       stdout: execFileSync(command, args, {
         encoding: 'utf8',
         stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: HELPER_TIMEOUT,
+        killSignal: 'SIGKILL',
         maxBuffer: 16 * 1024 * 1024
       })
     }
@@ -1334,23 +1363,16 @@ function saleFlowShots () {
   return FLOW_SHOTS
 }
 
-async function assertShotRedacted (source) {
-  let ocr, barcode
-  try {
-    ocr = await runCapture('tesseract', [source, '-'], 'ignore')
-    barcode = await runCapture('zbarimg', ['--quiet', '--raw', source], 'ignore')
-  } catch {
-    throw new CheckError('screenshots', 'screenshot scanners could not run')
+async function assertShotRedacted (file, source, deadline = state.runDeadline) {
+  const { account, hash, userOperationHash, depositAddress, payoutFrom, paymaster, externalTransactionId, asset, backend } = state.evidence
+  const contract = asset === 'USDT' ? (productionTarget() ? PRODUCTION_USDT : USDT) : undefined
+  const values = [account, hash, userOperationHash, depositAddress, payoutFrom, paymaster, externalTransactionId, asset, contract,
+    backend?.uid, backend?.id, 'EUR', ...(productionTarget() ? ['Polygon', 'POL'] : ['Ethereum', 'Sepolia', 'ETH'])]
+  const scan = (command, args) => {
+    if (state.interrupted) throw new CheckError('interrupted', 'run interrupted during screenshot scanning')
+    return runCapture(command, args, 'ignore', { deadline })
   }
-  if (ocr.code !== 0 || (barcode.code !== 0 && barcode.code !== 4)) {
-    throw new CheckError('screenshots', 'screenshot scanners could not read an image')
-  }
-  const text = compact(ocr.stdout)
-  const iban = compact(state.saleIban).toUpperCase()
-  if ((iban && (text.toUpperCase().includes(iban) || text.toUpperCase().includes(iban.slice(-8)))) ||
-    /[A-Z]{2}\d{2}[A-Z0-9]{11,30}/.test(text) || barcode.code === 0 || barcode.stdout.length > 0) {
-    throw new CheckError('screenshots', 'screenshot contains account details or a scannable code')
-  }
+  await assertEvidenceImage(file, source, values, scan, message => { throw new CheckError('screenshots', message) }, state.saleIban)
 }
 
 function registerShot (file, path) {
@@ -1373,7 +1395,7 @@ function discardCopiedShots () {
 
 async function copyShots () {
   for (const item of state.screenshots) {
-    await assertShotRedacted(state.shotSources.get(item.file))
+    await assertShotRedacted(item.file, state.shotSources.get(item.file))
     assertShotUnchanged(item)
   }
   if (state.interrupted) throw new CheckError('interrupted', 'run interrupted before screenshots were kept')
@@ -1383,6 +1405,7 @@ async function copyShots () {
       const dest = join(state.options.screenshots, item.file)
       copyFileSync(state.shotSources.get(item.file), dest, constants.COPYFILE_EXCL)
       state.copiedShots.push(dest)
+      if (sha256File(dest) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed during the copy')
     }
   } catch {
     discardCopiedShots()
@@ -1414,7 +1437,13 @@ async function runFlow (file, env, secrets) {
   try {
     mkdirSync(debugDir, { mode: 0o700 })
     mkdirSync(testOutputDir, { mode: 0o700 })
-    const result = await runCapture('maestro', args, 'ignore', childEnv, outDir)
+    const kind = basename(file)
+    const result = await runCapture('maestro', args, 'ignore', {
+      env: childEnv,
+      outDir,
+      timeout: FLOW_TIMEOUTS[kind],
+      deadline: kind === 'cleanup.yaml' ? Infinity : state.runDeadline
+    })
     if (result.code !== 0) state.failedStep = failedStep(result.stdout)
     const confirmations = confirmationCount(result.stdout)
     try {
@@ -1425,9 +1454,9 @@ async function runFlow (file, env, secrets) {
     } catch (error) {
       if (error instanceof CheckError) throw error
       send.noteError(error)
-      const unpaid = purchaseMode() ? 'nothing paid' : 'nothing sent'
       const step = state.evidence.depositAddress && confirmations === 1 ? undefined : state.failedStep
-      throw new CheckError('screenshots', `screenshot could not be staged${state.evidence.depositAddress ? '' : `; ${unpaid}`}`, step)
+      const suffix = purchaseMode() || state.evidence.depositAddress ? '' : '; nothing sent'
+      throw new CheckError('screenshots', `screenshot could not be staged${suffix}`, step)
     }
     return { code: result.code, confirmations }
   } finally {
@@ -1462,7 +1491,7 @@ function clearClipboard () {
     state.clipboardClearAttempted = true
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
-        const result = await runCapture('xcrun', ['simctl', 'pbcopy', state.udid], 'empty')
+        const result = await runCapture('xcrun', ['simctl', 'pbcopy', state.udid], 'empty', { deadline: Infinity })
         if (result.code === 0) {
           state.clipboard = false
           state.evidence.clipboardCleared = true
@@ -1765,11 +1794,8 @@ function userOperationLogs (raw, userOpHash, eventTopic) {
   if (matches.length !== 1) throw new CheckError('userop-event', `found ${matches.length} UserOperationEvent logs`)
   const eventLog = matches[0]
   const end = quantity(eventLog.logIndex, 'userop-event')
-  let start = -1n
-  for (const log of boundaries) {
-    const index = quantity(log.logIndex, 'userop-event')
-    if (index < end && index > start) start = index
-  }
+  const start = operationStart(boundaries, eventLog, BEFORE_EXECUTION_TOPIC,
+    log => quantity(log.logIndex, 'userop-event'), message => { throw new CheckError('userop-event', message) })
   return { eventLog, logs: logs.filter(log => {
     const index = quantity(log?.logIndex, 'transfer')
     return index > start && index < end
@@ -2355,10 +2381,6 @@ async function captureExplorer (browser, hash) {
   }
 }
 
-function shortenedTx (hash) {
-  return (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
-}
-
 async function captureBookingPage (browser, session, uid, expected, keep, onCompleted, deadline) {
   const name = bookingShotName(uid, session)
   const filePath = absentShot(name, 'booking-capture')
@@ -2400,7 +2422,7 @@ async function captureBookingPage (browser, session, uid, expected, keep, onComp
       await read(() => maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], true, 'booking', keep, 'booking-capture'))
       const after = await waitForState()
       if (after === shown) break
-      await read(() => assertShotRedacted(filePath))
+      await assertShotRedacted(name, filePath, Math.min(deadline ?? Infinity, state.runDeadline))
       shown = after
     }
     registerShot(name, filePath)
@@ -3029,28 +3051,25 @@ async function buyAndCheck (prelude) {
   if (state.interrupted) throw new CheckError('interrupted', 'nothing paid')
   const externalId = purchaseExternalId(prelude.moduleHead)
   state.evidence.externalTransactionId = externalId
+  send.beginPurchase(externalId, state.accountLock)
+  state.purchasePending = true
   state.flow1Started = true
-  let flow
-  try {
-    send.beginPurchase(externalId)
-    flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {
-      BUY_CENTS: String(options.fiatCents),
-      BUY_EXT: externalId,
-      BUY_AMOUNT: eurText(options.fiatCents).replace(/(?:\.00|(?<=\.\d)0)$/, '').replace('.', '[.]')
-    })
-  } finally {
-    await clearClipboard()
-  }
-  if (flow.code !== 0) throw new NotRunError('not run: purchase widget checks failed; no payment requested')
+  const flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {
+    BUY_CENTS: String(options.fiatCents),
+    BUY_EXT: externalId,
+    BUY_AMOUNT: eurText(options.fiatCents).replace(/(?:\.00|(?<=\.\d)0)$/, '').replace('.', '[.]')
+  })
+  if (flow.code !== 0) throw new CheckError('purchase-widget', 'purchase widget checks failed', state.failedStep)
+  await clearClipboard()
   if (!state.shotSources.has(BUY_FLOW_SHOTS[0])) {
-    throw new NotRunError('not run: the purchase widget was not safe to capture; no payment requested')
+    throw new CheckError('screenshots', 'purchase widget screenshot is missing')
   }
   assertBuyFlowShots()
-  await assertShotRedacted(state.shotSources.get(BUY_FLOW_SHOTS[0]))
-  if (state.interrupted) throw new CheckError('interrupted', 'nothing paid')
+  await assertShotRedacted(BUY_FLOW_SHOTS[0], state.shotSources.get(BUY_FLOW_SHOTS[0]))
+  if (state.interrupted) throw new CheckError('interrupted', 'purchase flow interrupted')
   const session = await purchaseSession(prelude.seed, options.rpc, options.fiatCents)
-  if (state.interrupted) throw new CheckError('interrupted', 'no payment requested')
-  console.log(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR`)
+  if (state.interrupted) throw new CheckError('interrupted', 'purchase flow interrupted')
+  process.stdout.write(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR` + '\n')
   const row = await followPurchase(session, externalId, prelude.buyBaseline, options.follow)
   state.evidence.backend = purchaseBackend(row)
   assertPurchaseShape(row, options.fiatCents)
@@ -3451,8 +3470,17 @@ function assertPass (body) {
   }
 }
 
+function recordLine (body) {
+  const line = redact(JSON.stringify(body)) + '\n'
+  if (state.secrets.some(secret => secret.length >= 16 && line.includes(secret))) {
+    throw new CheckError('record', 'record redaction failed')
+  }
+  return line
+}
+
 async function writeRecord (body) {
-  if (body.result === 'pass' || body.result === 'rehearsal-pass') {
+  const passing = body.result === 'pass' || body.result === 'rehearsal-pass'
+  if (passing) {
     try {
       assertVisibleIndex()
       if (git(['status', '--porcelain']) !== '' || git(['rev-parse', 'HEAD']) !== body.moduleHead) {
@@ -3464,33 +3492,53 @@ async function writeRecord (body) {
     }
   }
   const path = state.options.record
-  const line = redact(JSON.stringify(body)) + '\n'
-  if (state.secrets.some(secret => secret.length >= 16 && line.includes(secret))) {
-    throw new CheckError('record', 'record redaction failed')
-  }
-  const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  const line = recordLine(body)
+  const stage = passing ? join(dirname(path), `.wallet-ui-record-${randomBytes(16).toString('hex')}`) : path
+  const file = await open(stage, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
   try {
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
-      throw new Error('record is not a private regular file')
+    try {
+      const stat = await file.stat()
+      if (!stat.isFile() || stat.uid !== process.getuid() || stat.nlink !== 1 || (stat.mode & 0o077) !== 0) {
+        throw new Error('record is not a private regular file')
+      }
+      await file.chmod(0o600)
+      await file.writeFile(line)
+      if (passing) await file.sync()
+    } finally {
+      await file.close()
     }
-    await file.chmod(0o600)
-    await file.writeFile(line)
+    if (passing) linkSync(stage, path)
+    if (body.result === 'pass' && state.purchasePending) {
+      try {
+        send.finishPurchase(state.accountLock)
+        state.purchasePending = false
+      } catch {
+        unlinkSync(path)
+        throw new CheckError('account-lock', 'the purchase may still be pending in the account lock')
+      }
+    }
+    state.recordWritten = true
   } finally {
-    await file.close()
+    if (passing) {
+      try { unlinkSync(stage) } catch (error) { cleanupWarning(error) }
+    }
   }
-  state.recordWritten = true
 }
 
-async function writeFail (error) {
-  if (state.recordWritten || !state.options?.record) return
+function failureRecord (error) {
   const failedCheck = error instanceof CheckError ? error.failedCheck : 'run'
   const body = measuredRecord()
   if (body.screenshots) body.screenshots = []
   body.result = rehearsalMode() ? 'rehearsal-fail' : 'fail'
   body.failedCheck = failedCheck
+  if (state.purchasePending) body.purchaseMayBePending = true
+  return body
+}
+
+async function writeFail (error) {
+  if (state.recordWritten || !state.options?.record) return
   try {
-    state.recordPromise = writeRecord(body)
+    state.recordPromise = writeRecord(failureRecord(error))
     await state.recordPromise
   } catch (writeError) {
     console.error(`wallet-ui failed: record: ${redact(writeError?.message ?? writeError)}`)
@@ -3516,15 +3564,20 @@ function discardFlowOutputs () {
   state.flowOutputs.length = 0
 }
 
+async function discardScreenshotStaging () {
+  try { await stopEvidenceScans() } catch (error) { cleanupWarning(error) }
+  if (state.shotDir) {
+    try { rmSync(state.shotDir, { recursive: true, force: true }) } catch (error) { cleanupWarning(error) }
+  }
+}
+
 function releaseResources () {
   if (state.releasePromise) return state.releasePromise
   state.releasePromise = (async () => {
     state.seedBytes?.fill(0)
     state.seedBytes = null
     try { discardFlowOutputs() } catch (error) { cleanupWarning(error) }
-    if (state.shotDir) {
-      try { rmSync(state.shotDir, { recursive: true, force: true }) } catch (error) { cleanupWarning(error) }
-    }
+    await discardScreenshotStaging()
     try {
       if (state.browser) {
         const browser = state.browser
@@ -3560,9 +3613,16 @@ function releaseResources () {
 }
 
 function activeChildren () {
-  const children = new Set(state.maestroChildren)
-  if (state.child) children.add(state.child)
-  return children
+  return new Set(state.children)
+}
+
+function signalGroup (child, signal) {
+  if (child.pid === undefined) return
+  try {
+    process.kill(-child.pid, signal)
+  } catch (error) {
+    if (error.code !== 'ESRCH') cleanupWarning(error)
+  }
 }
 
 async function signalChildrenAndWait (pending, signal, timeout) {
@@ -3582,17 +3642,7 @@ async function signalChildrenAndWait (pending, signal, timeout) {
     }
   })
   try {
-    for (const { child, detached } of pending) {
-      try {
-        if (detached) {
-          if (child.pid !== undefined) process.kill(-child.pid, signal)
-        } else {
-          child.kill(signal)
-        }
-      } catch (error) {
-        if (error.code !== 'ESRCH') cleanupWarning(error)
-      }
-    }
+    for (const { child } of pending) signalGroup(child, signal)
     await closed
     return pending
   } finally {
@@ -3610,10 +3660,16 @@ function warnUnclosedChildren (children) {
 }
 
 async function forceSignalExit () {
-  console.error('wallet-ui: interrupted during cleanup; erase the simulator before the next run')
+  console.error('wallet-ui: interrupted during cleanup')
+  if (state.flow1Started) console.error('wallet-ui: erase the simulator before the next run')
   const pending = await signalChildrenAndWait(activeChildren(), 'SIGKILL', 5_000)
   try { discardFlowOutputs() } catch (error) { cleanupWarning(error) }
+  await discardScreenshotStaging()
   warnUnclosedChildren(pending)
+  if (state.purchasePending && !state.recordPromise) {
+    discardCopiedShots()
+    await writeFail(new CheckError('interrupted', 'received a second signal during the purchase'))
+  }
   try { releaseAccountLock() } catch (error) { cleanupWarning(error) }
   try {
     if (state.lockHeld) {
@@ -3626,7 +3682,7 @@ async function forceSignalExit () {
 
 function installSignalHandlers () {
   const onSignal = signal => {
-    const exitCode = signal === 'SIGINT' ? 130 : 143
+    const exitCode = state.purchasePending ? 1 : signal === 'SIGINT' ? 130 : 143
     if (state.interrupted) {
       if (!state.forceExitPromise) state.forceExitPromise = forceSignalExit()
       return
@@ -3635,13 +3691,12 @@ function installSignalHandlers () {
     state.signalExitCode = exitCode
     state.signalPromise = (async () => {
       try {
-        if (state.cleanupPromise) await state.cleanupPromise
-        else {
-          const pending = await signalChildrenAndWait(activeChildren(), 'SIGTERM', 10_000)
-          if (pending.size && !state.forceExitPromise) {
-            const unclosed = await signalChildrenAndWait(activeChildren(), 'SIGKILL', 5_000)
-            if (!state.forceExitPromise) warnUnclosedChildren(unclosed)
-          }
+        if (state.cleanupPromise) await state.cleanupPromise.catch(cleanupWarning)
+        if (state.forceExitPromise) return state.forceExitPromise
+        const pending = await signalChildrenAndWait(activeChildren(), 'SIGTERM', 10_000)
+        if (pending.size && !state.forceExitPromise) {
+          const unclosed = await signalChildrenAndWait(activeChildren(), 'SIGKILL', 5_000)
+          if (!state.forceExitPromise) warnUnclosedChildren(unclosed)
         }
       } catch (error) { cleanupWarning(error) }
       if (state.forceExitPromise) return state.forceExitPromise
@@ -3690,17 +3745,16 @@ async function main () {
       throw new UsageError('--screenshots already contains a result from this flow')
     }
   }
-  if (options.send) {
-    installSignalHandlers()
-    takeLock(simulatorLockPath())
-  }
+  if (options.send || options.rehearse) installSignalHandlers()
+  if (options.send) takeLock(simulatorLockPath())
   const prelude = await preflight(options)
   if (state.interrupted) await state.signalPromise
   if (!options.send && !options.rehearse) {
-    console.log('wallet-ui preflight ok')
+    process.stdout.write('wallet-ui preflight ok' + '\n')
     return
   }
   state.shotDir = mkdtempSync(join(tmpdir(), 'wallet-ui-shots-'))
+  state.runDeadline = Date.now() + (30 + (options.follow ?? 0)) * 60_000
   if (options.rehearse) {
     state.evidence = {
       rehearsal: true,
@@ -3754,7 +3808,7 @@ async function main () {
       await copyShots()
       state.recordPromise = writeRecord(body)
       await state.recordPromise
-      console.log('wallet-ui rehearsal: pass (read-only; not a run)')
+      process.stdout.write('wallet-ui rehearsal: pass (read-only; not a run)' + '\n')
       return
     }
     for (const scanner of ['tesseract', 'zbarimg']) {
@@ -3777,8 +3831,7 @@ async function main () {
     discardFlowOutputs()
     state.recordPromise = writeRecord(body)
     await state.recordPromise
-    if (options.buy) send.finishPurchase()
-    console.log(body.mode === 'rejected' ? 'wallet-ui pass: rejected' : `wallet-ui pass: ${body.hash}`)
+    process.stdout.write((body.mode === 'rejected' ? 'wallet-ui pass: rejected' : `wallet-ui pass: ${body.hash}`) + '\n')
   } catch (error) {
     send.noteError(error)
     if (!state.recordWritten) discardCopiedShots()
@@ -3803,6 +3856,9 @@ async function main () {
     if (state.interrupted) {
       await state.signalPromise
       return
+    }
+    if (state.purchasePending && (error instanceof UsageError || error instanceof NotRunError || error instanceof AccountLockError)) {
+      error = new CheckError('purchase-widget', 'purchase verification stopped after the widget flow started')
     }
     if (error instanceof UsageError || error instanceof NotRunError) throw error
     if (state.evidence.dirty === false) {
@@ -3830,7 +3886,7 @@ try {
   else if (error instanceof NotRunError || error instanceof AccountLockError) process.exitCode = 3
   else process.exitCode = 1
   if (rehearsalMode() && process.exitCode === 1) {
-    console.log('wallet-ui rehearsal: fail (read-only; not a run)')
+    process.stdout.write('wallet-ui rehearsal: fail (read-only; not a run)' + '\n')
   }
 } finally {
   if (state.interrupted) await state.signalPromise
