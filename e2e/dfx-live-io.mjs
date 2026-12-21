@@ -137,8 +137,11 @@ export function maskedShape (part) {
 }
 
 // One to seven digits directly followed by a unit of this list, in lower case: an amount, a time or an
-// ordinal such as 24h, 7m, 10x or 1st. An IBAN group is all digits or starts with the country code,
-// so such a fragment cannot be part of one.
+// ordinal such as 24h, 7m, 10x or 1st. Printed IBAN groups can be all letters (NWBK) or mixed (X054,
+// 01S), but IBANs are displayed in upper case, so a lower-case match is no IBAN group; dropping it still
+// leaves the country code, the check digits and the other groups for the shape check, and the payout
+// IBAN tail check is unaffected. Keep this pattern case-sensitive (lower case only) and never test it
+// against a lower-cased part: that would remove an upper-case IBAN group such as 01S from the join.
 const DIGITS_WITH_UNIT = /^\d{1,7}(?:h|m|s|d|x|min|st|nd|rd|th|eur|chf|usd|usdt|pol)$/u
 
 // Wallet and DFX screens: a part of one or two letters and digits, or digits with a listed unit,
@@ -189,8 +192,8 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     const compactValue = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase()
     fail(`${kind}: refused private value with ${tokenClass(compactValue)} ${maskedShape(compactValue)}`)
   }
-  // Digits with a listed lower-case unit are left out of the IBAN-shape join as well: they cannot be
-  // part of an IBAN group, and glued to the next words they would look like a country code and check digits.
+  // Digits with a listed lower-case unit are left out of the IBAN-shape join as well: IBANs are
+  // displayed in upper case, so they are no IBAN group (see DIGITS_WITH_UNIT), and glued to the next words they would look like a country code and check digits.
   if (kind !== 'explorer') {
     const omitFromIbanCheck = part => !/^\d+$/.test(part) &&
       (DIGITS_WITH_UNIT.test(part) || runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))
