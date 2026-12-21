@@ -103,9 +103,10 @@
         "if (!TRUNCATION.test(part)) return part",
         "return part.split(TRUNCATION).map(piece => omitFromIbanCheck(piece) ? '' : piece).join('…')",
         "})).join('')",
-        "if (IBAN_SHAPED.test(remaining)) fail(`${kind}: IBAN-shaped text`)"
+        "const ibanShaped = IBAN_SHAPED.exec(remaining)",
+        "if (ibanShaped) fail(`${kind}: IBAN-shaped text ${maskedShape(ibanShaped[0])}`)"
       ],
-      "span": 9,
+      "span": 10,
       "style": {
         "kind": "abs",
         "backtick": true

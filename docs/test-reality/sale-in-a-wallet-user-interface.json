@@ -419,6 +419,62 @@
     {
       "heading": null,
       "headingLevel": null,
+      "component": "Pending user operations at the bundler",
+      "status": "mixed — the patched wallet's own count of the user operations it signs and submits stands in for the bundler's pending list",
+      "statusKind": "mixed",
+      "mechanism": "On the gasless networks the patched starter raises a count in its data container before it asks the account to sign and submit a sponsored user operation [ref 0]. On production the runner reads that count before flow 2 and again after the send or the observation window. A production sale requires it to rise by exactly one [ref 1]. A production rejection requires it unchanged [ref 2], and only then does the account lock release the attempt [ref 3]. An unreadable count before flow 2 ends the run as not run; after flow 2 it fails the run with the lock held.",
+      "insteadOf": "a read of the bundler's pending user operations for the account, which the runner does not perform",
+      "doesNotProve": "An unchanged count does not prove that no other wallet, device or process holds a user operation of the account at the bundler; it proves only that this wallet submitted none.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+      recordUserOperation(String(account?.address ?? ''));"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (userOperationsAfter !== userOperationsBefore + 1) {"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (production && userOperationsAfter !== userOperationsBefore) throw new CheckError('user-operations', 'the wallet signed or submitted a user operation during the rejection')"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/account-lock.mjs",
+          "anchor": [
+            "if (!count(userOperationsBefore) || !count(userOperationsAfter) || userOperationsBefore !== userOperationsAfter) return false"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
       "component": "Bank payout of the sale",
       "status": "not observed — the runner stops observing at PayoutInProgress or Completed on Sepolia and at Completed on production",
       "statusKind": "mixed",

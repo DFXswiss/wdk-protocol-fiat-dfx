@@ -64,6 +64,7 @@ export default class DfxProtocol extends FiatProtocol {
      * @overload
      * @param {undefined} [account] - Omit to access only quotes and supported lists.
      * @param {DfxProtocolConfig} [config] - API and widget configuration (default: `{}`).
+     * @throws {ValueError} If config is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If environment is not production, sandbox or local.
      * @throws {ValueError} If local apiUrl is missing or is not an HTTP(S) loopback origin.
      * @throws {ValueError} If local appUrl is missing or is not an HTTP(S) loopback origin.
@@ -83,6 +84,7 @@ export default class DfxProtocol extends FiatProtocol {
      * @overload
      * @param {IWalletAccountReadOnly} readOnlyAccount - Read-only account; buy/sell throw AccountRequiredError and getTransactionDetail throws ProviderError.
      * @param {DfxProtocolConfig} [config] - API and widget configuration (default: `{}`).
+     * @throws {ValueError} If config is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If environment is not production, sandbox or local.
      * @throws {ValueError} If local apiUrl is missing or is not an HTTP(S) loopback origin.
      * @throws {ValueError} If local appUrl is missing or is not an HTTP(S) loopback origin.
@@ -102,6 +104,7 @@ export default class DfxProtocol extends FiatProtocol {
      * @overload
      * @param {IWalletAccount} signingAccount - Account used to sign DFX authentication messages.
      * @param {DfxProtocolConfig} [config] - API and widget configuration (default: `{}`).
+     * @throws {ValueError} If config is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If environment is not production, sandbox or local.
      * @throws {ValueError} If local apiUrl is missing or is not an HTTP(S) loopback origin.
      * @throws {ValueError} If local appUrl is missing or is not an HTTP(S) loopback origin.
@@ -131,6 +134,7 @@ export default class DfxProtocol extends FiatProtocol {
      * @returns {Promise<BuyResult>} An object with the purchase widget URL (`buyUrl`).
      * @throws {AccountRequiredError} If a signing account is unavailable.
      * @throws {AccountRequiredError} If an account call reports a missing account.
+     * @throws {ValueError} If options or options.config is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If an account call rejects a value.
      * @throws {ValueError} If the asset or network is unsupported for buying.
      * @throws {ValueError} If the asset spelling is ambiguous on a network.
@@ -161,6 +165,7 @@ export default class DfxProtocol extends FiatProtocol {
      *
      * @param {DfxBuyQuoteOptions} options - Purchase asset, currency and one amount in smallest units; optional config.network selects the network.
      * @returns {Promise<FiatQuote>} Amounts and fees in smallest units; rate from response fiat/crypto display amounts including fees, rounded half up to 18 significant digits without exponent notation.
+     * @throws {ValueError} If options or options.config is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If the asset or network is unsupported for buying.
      * @throws {ValueError} If the asset spelling is ambiguous on a network.
      * @throws {ValueError} If the asset is ambiguous across networks.
@@ -192,6 +197,7 @@ export default class DfxProtocol extends FiatProtocol {
      * @returns {Promise<SellResult>} An object with the sale widget URL (`sellUrl`).
      * @throws {AccountRequiredError} If a signing account is unavailable.
      * @throws {AccountRequiredError} If an account call reports a missing account.
+     * @throws {ValueError} If options or options.config is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If an account call rejects a value.
      * @throws {ValueError} If the asset or network is unsupported for selling.
      * @throws {ValueError} If the asset spelling is ambiguous on a network.
@@ -222,6 +228,7 @@ export default class DfxProtocol extends FiatProtocol {
      *
      * @param {DfxSellQuoteOptions} options - Sale asset, currency and one amount in smallest units; optional config.network selects the network.
      * @returns {Promise<FiatQuote>} Amounts and fees in smallest units; rate from response fiat/crypto display amounts including fees, rounded half up to 18 significant digits without exponent notation.
+     * @throws {ValueError} If options or options.config is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If the asset or network is unsupported for selling.
      * @throws {ValueError} If the asset spelling is ambiguous on a network.
      * @throws {ValueError} If the asset is ambiguous across networks.
@@ -253,6 +260,7 @@ export default class DfxProtocol extends FiatProtocol {
      * @param {Object} [options] - Selects lookup by DFX transaction UID or wallet-assigned external transaction ID (default: `{}`).
      * @param {'uid' | 'externalTransactionId'} [options.idType] - Identifier type; defaults to uid.
      * @returns {Promise<FiatTransactionDetail>} Normalized transaction status and asset codes.
+     * @throws {ValueError} If options is null, an array, a primitive or not a plain object.
      * @throws {ValueError} If idType is neither uid nor externalTransactionId.
      * @throws {ValueError} If the UID is empty or whitespace-only.
      * @throws {ValueError} If externalTransactionId is not 1–256 characters from A-Z, a-z, 0-9, dot, underscore, colon and hyphen.

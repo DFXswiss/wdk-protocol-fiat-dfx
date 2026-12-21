@@ -51,6 +51,22 @@ function isExternalId (value) {
   return typeof value === 'string' && value.length > 0 && value.length <= 256 && !/[^A-Za-z0-9._:-]/.test(value)
 }
 
+// The patched starter's count of signed and submitted user operations, as JSON text
+// {"account": "<address>", "count": <n>}: the count for that account, or null for any other content.
+export function parseUserOperationCount (text, account) {
+  let saved
+  try {
+    saved = JSON.parse(text)
+  } catch {
+    return null
+  }
+  const address = /^0x[0-9a-fA-F]{40}$/
+  if (!saved || typeof saved !== 'object' || Array.isArray(saved) || Object.keys(saved).length !== 2 ||
+      typeof saved.account !== 'string' || !address.test(saved.account) || typeof account !== 'string' || !address.test(account) ||
+      saved.account.toLowerCase() !== account.toLowerCase() || !Number.isSafeInteger(saved.count) || saved.count < 0) return null
+  return saved.count
+}
+
 export function trackSend () {
   let pending = false
   let pendingPurchase
@@ -89,8 +105,18 @@ export function trackSend () {
       if (status === 0 || status === 1 || status === 0n || status === 1n) pending = false
     },
     // A rejected transfer: called only after the nonces, the balances and the backend list
-    // showed that nothing was sent. Any other outcome keeps the attempt pending.
-    settleRejected () { pending = false },
+    // showed that nothing was sent. Those reads cannot see a user operation that a bundler still
+    // holds, so the wallet's count of signed and submitted user operations must also be unchanged:
+    // two equal non-negative safe integers. Any other outcome keeps the attempt pending.
+    settleRejected (userOperationsBefore, userOperationsAfter) {
+      const count = value => Number.isSafeInteger(value) && value >= 0
+      if (!count(userOperationsBefore) || !count(userOperationsAfter) || userOperationsBefore !== userOperationsAfter) return false
+      pending = false
+      return true
+    },
+    // A rejected transfer of a plain account (Sepolia): no bundler is involved, and the pending
+    // nonce the caller compared already covers a transaction in the node's pool.
+    settleRejectedPlainAccount () { pending = false },
     get pending () { return pending },
     release (lock) { lock?.(pending || pendingPurchase !== undefined ? hashes : undefined, pendingPurchase) }
   }

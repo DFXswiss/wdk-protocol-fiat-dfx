@@ -16,7 +16,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Interface, getAddress, id, parseUnits } from 'ethers'
 import { numberText, parseNumbers } from '../../src/json.js'
-import { assertEvidenceImage, createEvidenceStage, discardEvidenceStage, operationStart, postJsonRpc, readDfxJson, scanEvidenceImage, stopEvidenceScans } from '../dfx-live-io.mjs'
+import { amountRenderings, assertEvidenceImage, createEvidenceStage, discardEvidenceStage, operationStart, postJsonRpc, readDfxJson, scanEvidenceImage, stopEvidenceScans } from '../dfx-live-io.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const VERSION_URL = 'https://api.dfx.swiss/version'
@@ -231,6 +231,14 @@ function recordedCommand (args, mode, amount, asset) {
   return `node wallet-ui/run-sale.mjs ${clean.join(' ')}`
 }
 
+// The --amount text of a recorded sale or rejection command; recordedCommand checks it against the amount.
+function recordedAmount (args, label) {
+  const index = Array.isArray(args) ? args.indexOf('--amount') : -1
+  const text = index === -1 ? undefined : args[index + 1]
+  if (typeof text !== 'string' || text === '') fail(label, 'record has no recorded --amount')
+  return text
+}
+
 function assertBackendHash (value, hash, field) {
   if (typeof value !== 'string' || !TX_HASH.test(value) || value.toLowerCase() !== hash.toLowerCase()) {
     fail('backend', `${field} does not match the transaction hash`)
@@ -375,7 +383,7 @@ function assertPurchase (record, label) {
   const asset = recordAsset(record, label)
   const { decimals } = ASSETS[asset]
   const common = commonFields(record, label)
-  const hash = requireHash(record.hash, label)
+  const hash = requireHash(record.hash, label).toLowerCase()
   const block = requireBlock(record.block, label)
   const payoutFrom = requireAddress(record.payoutFrom, label, 'payoutFrom is not an address')
   if (isZeroAddress(payoutFrom) || payoutFrom === common.account) fail(label, 'payoutFrom is zero or the account')
@@ -431,7 +439,6 @@ function assertPurchase (record, label) {
     balances,
     id: plainId(backend.id, label),
     uid: uidText(backend.uid, label),
-    outputTxId: backend.outputTxId,
     command: recordedCommand(record.command, 'purchase', fiatCents, asset)
   }
 }
@@ -441,7 +448,7 @@ function assertSale (record, label) {
   const asset = recordAsset(record, label)
   const { decimals } = ASSETS[asset]
   const common = commonFields(record, label)
-  const hash = requireHash(record.hash, label)
+  const hash = requireHash(record.hash, label).toLowerCase()
   const userOperationHash = requireHash(record.userOperationHash, label, 'userOperationHash is not a 32-byte hash')
   const block = requireBlock(record.block, label)
   const paymaster = requireAddress(record.paymaster, label, 'paymaster is not an address')
@@ -452,6 +459,10 @@ function assertSale (record, label) {
   if (typeof record.sellRouteId !== 'string' || !/^[1-9]\d*(?![\s\S])/.test(record.sellRouteId)) fail(label, 'sell route id is missing or invalid')
   if (record.feePaidBy !== 'paymaster') fail(label, 'feePaidBy is not paymaster')
   if (record.walletConfirmations !== 1) fail(label, 'walletConfirmations is not 1')
+  const operations = record.userOperations
+  if (!operations || !Number.isSafeInteger(operations.before) || operations.before < 0 || operations.after !== operations.before + 1) {
+    fail(label, 'the wallet user operation count did not rise by exactly one')
+  }
   const backend = record.backend
   if (!backend || typeof backend !== 'object' || Array.isArray(backend)) fail(label, 'backend is missing')
   assertBackendHash(backend.inputTxId, hash, 'inputTxId')
@@ -492,7 +503,7 @@ function assertSale (record, label) {
     outputDate: backend.outputDate ?? null,
     id: plainId(backend.id, label),
     uid: uidText(backend.uid, label),
-    inputTxId: backend.inputTxId,
+    amountText: recordedAmount(record.command, label),
     command: recordedCommand(record.command, 'sale', sold, asset)
   }
 }
@@ -514,6 +525,8 @@ function assertRejection (record, label) {
   }
   if (nonce.before !== nonce.after || nonce.pendingAfter !== nonce.after) fail(label, 'account nonce changed')
   if (nonce.entryPointBefore !== nonce.entryPointAfter) fail(label, 'EntryPoint nonce changed')
+  if (!Number.isSafeInteger(nonce.walletUserOperationsBefore) || nonce.walletUserOperationsBefore < 0 ||
+    nonce.walletUserOperationsBefore !== nonce.walletUserOperationsAfter) fail(label, 'the wallet user operation count changed or was not read')
   const observation = record.observation
   if (!observation || !Number.isSafeInteger(observation.fromBlock) || !Number.isSafeInteger(observation.toBlock) ||
     observation.fromBlock < 1 || observation.toBlock < observation.fromBlock || !Number.isSafeInteger(observation.minutes) || observation.minutes < 1) {
@@ -527,13 +540,14 @@ function assertRejection (record, label) {
     if (row.before !== row.after) fail(label, 'a balance changed during the rejection')
   }
   // The recorded --amount is the transfer that was left on the review screen.
-  const amountIndex = Array.isArray(record.command) ? record.command.indexOf('--amount') : -1
-  const amount = amountIndex === -1 ? null : amountInUnits(record.command[amountIndex + 1], decimals)
+  const amountText = recordedAmount(record.command, label)
+  const amount = amountInUnits(amountText, decimals)
   if (amount === null || amount <= 0n) fail(label, 'rejection has no recorded --amount')
   return {
     ...common,
     kind: 'rejection',
     asset,
+    amountText,
     depositAddress,
     deposit,
     balances,
@@ -1059,6 +1073,8 @@ function shotValues (leg) {
   if (leg.kind === 'purchase') values.push(leg.hash, leg.payoutFrom, leg.uid, leg.id, leg.externalId)
   if (leg.kind === 'sale') values.push(leg.hash, leg.userOperationHash, leg.depositAddress, leg.paymaster, leg.uid, leg.id)
   if (leg.kind === 'rejection') values.push(leg.depositAddress)
+  // The sale or rejection amount in every rendering, as the runner passes it (amountRenderings).
+  if (leg.kind !== 'purchase') values.push(...amountRenderings(leg.amountText, ASSETS[leg.asset].decimals))
   return values
 }
 
@@ -1118,11 +1134,13 @@ async function writeOutputs (pairs, rejections, chain) {
     wiederholungen: chronological.reduce((sum, leg) => sum + leg.stepRetries, 0),
     lese_wiederholungen: Object.fromEntries(chronological.map(leg => [leg.dirName, leg.readRetries])),
     schalter: [],
+    // A bank-paid purchase funds the account: it has no wallet confirmation and no buchung here.
+    // Its booking proof is backend_beleg.antwort.kaeufe and its buchung-kauf screenshot.
     txs: txLegs.map(leg => {
       const asset = leg.asset
       const entry = {
         hash: leg.hash,
-        rolle: leg.kind === 'purchase' ? 'kauf' : 'verkauf',
+        rolle: leg.kind === 'purchase' ? 'funding' : 'verkauf',
         asset,
         from: chain.from.get(leg),
         saldo: { vorher: leg.balances[asset].before, nachher: leg.balances[asset].after }
@@ -1130,8 +1148,6 @@ async function writeOutputs (pairs, rejections, chain) {
       if (leg.kind === 'sale') {
         entry.bestaetigungen = 1
         entry.buchung = { status: leg.state, uid: leg.uid, outputDate: leg.outputDate }
-      } else {
-        entry.buchung = { status: 'Completed', uid: leg.uid }
       }
       return entry
     }),
@@ -1152,8 +1168,9 @@ async function writeOutputs (pairs, rejections, chain) {
     backend_beleg: {
       endpoint: 'GET /v1/transaction',
       antwort: {
-        kaeufe: pairs.map(({ purchase }) => ({ asset: purchase.asset, id: purchase.id, uid: purchase.uid, outputTxId: purchase.outputTxId, state: 'Completed', externalTransactionId: purchase.externalId })),
-        verkaeufe: pairs.map(({ sale }) => ({ asset: sale.asset, id: sale.id, uid: sale.uid, inputTxId: sale.inputTxId, state: sale.state, outputDate: sale.outputDate }))
+        // The hashes are the normalised lowercase values of txs[].hash; the backend values were checked equal to them.
+        kaeufe: pairs.map(({ purchase }) => ({ asset: purchase.asset, id: purchase.id, uid: purchase.uid, outputTxId: purchase.hash, state: 'Completed', externalTransactionId: purchase.externalId })),
+        verkaeufe: pairs.map(({ sale }) => ({ asset: sale.asset, id: sale.id, uid: sale.uid, inputTxId: sale.hash, state: sale.state, outputDate: sale.outputDate }))
       }
     }
   }

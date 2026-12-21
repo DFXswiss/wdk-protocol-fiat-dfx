@@ -35,6 +35,30 @@ export function shortenedTx (hash) {
   return (hash.slice(0, 24) + '...' + hash.slice(-22)).toLowerCase()
 }
 
+// Run values for a crypto amount given as a decimal text: the text itself, its base units and the
+// decimal truncated and rounded half up to every number of decimals from 0 to the asset's decimals,
+// each with and without trailing zeros. Wallet and DFX screens show one of these; an 18-decimal POL
+// amount carries a fractional digit run of eight or more digits.
+export function amountRenderings (text, decimals) {
+  const match = typeof text === 'string' ? /^(\d+)(?:\.(\d+))?$/.exec(text) : null
+  if (!match || !Number.isSafeInteger(decimals) || decimals < 0 || (match[2]?.length ?? 0) > decimals) return []
+  const base = BigInt(match[1] + (match[2] ?? '').padEnd(decimals, '0'))
+  const renderings = new Set([text, base.toString()])
+  const decimal = (units, places) => {
+    if (places === 0) return [units.toString()]
+    const scale = 10n ** BigInt(places)
+    const full = `${units / scale}.${(units % scale).toString().padStart(places, '0')}`
+    return [full, full.replace(/0+$/, '').replace(/\.$/, '')]
+  }
+  for (let places = 0; places <= decimals; places++) {
+    const cut = 10n ** BigInt(decimals - places)
+    for (const units of [base / cut, (base + cut / 2n) / cut]) {
+      for (const rendering of decimal(units, places)) renderings.add(rendering)
+    }
+  }
+  return [...renderings]
+}
+
 function evidenceValues (values) {
   const allowed = new Set()
   for (const value of values) {
@@ -105,6 +129,25 @@ function tokenClass (token) {
   return 'mixed characters'
 }
 
+// The refused part without its content: letters become A, digits 9, everything else stays.
+export function maskedShape (part) {
+  const text = String(part)
+  const length = [...text].length
+  return `(shape ${text.replace(/\p{L}/gu, 'A').replace(/\p{N}/gu, '9')}, ${length} character${length === 1 ? '' : 's'})`
+}
+
+// Wallet and DFX screens: a short part or an amount or time with a unit cannot carry a run value.
+// Parts of one or two characters pass, parts of three characters pass unless they are hex-looking,
+// and one to seven digits with one to three letters before or after pass unless the letters are all a-f.
+function isUnitFragment (part) {
+  if (!/^[\p{L}\p{N}]+$/u.test(part)) return false
+  const length = [...part].length
+  if (length <= 2) return true
+  if (length === 3 && !HEX_PART.test(part)) return true
+  const unit = /^\d{1,7}(\p{L}{1,3})$/u.exec(part) ?? /^(\p{L}{1,3})\d{1,7}$/u.exec(part)
+  return unit !== null && !/^[a-f]+$/i.test(unit[1])
+}
+
 export async function assertEvidenceImage (file, source, values, run, fail, iban = '', kind = screenshotKind(file)) {
   let words
   let ocr
@@ -119,7 +162,7 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     fail(`${kind}: screenshot vocabulary or scanners unavailable`)
   }
   if (ocr.code !== 0 || (barcode.code !== 0 && barcode.code !== 4)) fail(`${kind}: screenshot scanners could not read the image`)
-  if (barcode.code === 0 || barcode.stdout.length > 0) fail(`${kind}: scannable code refused`)
+  if (barcode.code === 0 || barcode.stdout.length > 0) fail(`${kind}: scannable code refused ${maskedShape(String(barcode.stdout).trim())}`)
   const runValues = evidenceValues(values)
   const hexValues = values.filter(value => typeof value === 'string' && RUN_HEX_VALUE.test(value)).map(value => value.toLowerCase())
   const isRunValue = part => runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues)
@@ -133,14 +176,15 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
       if (!TRUNCATION.test(part)) return part
       return part.split(TRUNCATION).map(piece => omitFromIbanCheck(piece) ? '' : piece).join('…')
     })).join('')
-    if (IBAN_SHAPED.test(remaining)) fail(`${kind}: IBAN-shaped text`)
+    const ibanShaped = IBAN_SHAPED.exec(remaining)
+    if (ibanShaped) fail(`${kind}: IBAN-shaped text ${maskedShape(ibanShaped[0])}`)
   }
   // Every kind, the explorer included: the known payout IBAN by its last eight characters
   // (the whole IBAN contains them).
   const compactOcr = tokens.join('').replace(/[\p{P}\p{S}]/gu, '').toUpperCase()
   for (const value of [iban].flat()) {
     const tail = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase().slice(-8)
-    if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)}`)
+    if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)} ${maskedShape(tail)}`)
   }
   const explorer = kind === 'explorer'
   const longDigitsAllowed = text => explorer || [...text.matchAll(LONG_DIGITS)]
@@ -150,17 +194,17 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     // Up to seven digits are amount, date or time fragments; longer digit parts must be run values.
     if (/^\d+$/.test(part)) return part.length < 8 || longDigitsAllowed(part)
     if (explorer) return /^[\p{L}\p{N}]+$/u.test(part) || isHexEvidence(part, words)
-    return isRunHexEvidence(part, words, hexValues)
+    return isUnitFragment(part) || isRunHexEvidence(part, words, hexValues)
   }
   for (const token of tokens) {
     if (NUMBER_TOKEN.test(token) || DATE_TOKEN.test(token) || TIME_TOKEN.test(token)) {
-      if (!longDigitsAllowed(token.replace(/[^\d]+/gu, ' '))) fail(`${kind}: refused OCR token with numbers`)
+      if (!longDigitsAllowed(token.replace(/[^\d]+/gu, ' '))) fail(`${kind}: refused OCR token with numbers ${maskedShape(token)}`)
       continue
     }
     for (const part of token.match(EVIDENCE_PARTS) ?? []) {
       if (permitted(part)) continue
       for (const piece of part.split(TRUNCATION)) {
-        if (!permitted(piece)) fail(`${kind}: refused OCR token with ${tokenClass(piece)}`)
+        if (!permitted(piece)) fail(`${kind}: refused OCR token with ${tokenClass(piece)} ${maskedShape(piece)}`)
       }
     }
   }

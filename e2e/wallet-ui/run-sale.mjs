@@ -11,7 +11,7 @@
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomInt } from 'node:crypto'
 import { closeSync, constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from 'node:fs'
-import { open } from 'node:fs/promises'
+import { open, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
@@ -24,9 +24,9 @@ import { Contract, Interface, JsonRpcProvider, ZeroAddress, getAddress, id, isAd
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../../src/constants.js'
 import { numberText, parseNumbers } from '../../src/json.js'
-import { acquireAccountLock, acquireSimulatorLock, AccountLockError, trackSend } from '../account-lock.mjs'
+import { acquireAccountLock, acquireSimulatorLock, AccountLockError, parseUserOperationCount, trackSend } from '../account-lock.mjs'
 import {
-  assertEvidenceImage, isAllowedAddress, isTransactionHash, operationStart, postJsonRpc, readAllowedAddresses,
+  amountRenderings, assertEvidenceImage, isAllowedAddress, isTransactionHash, operationStart, postJsonRpc, readAllowedAddresses,
   readDfxJson, readDfxText, readPrivateBytes, shortenedTx, stopEvidenceScans
 } from '../dfx-live-io.mjs'
 
@@ -47,6 +47,9 @@ const ARCHIVE_RPC = 'https://polygon.gateway.tenderly.co'
 const BASELINE_SOURCE = 'archive block-1 via polygon.gateway.tenderly.co'
 const PURCHASE_BASELINE_SOURCE = 'preflight latest; archive block-1 and block via polygon.gateway.tenderly.co'
 const BUNDLE_ID = 'io.tether.wdk.starter.reactnative'
+// The patched starter counts every sponsored user operation it signs and submits in this file
+// under Documents in its data container (src/wdk/userOperationCount.ts in starter.patch).
+const USER_OPERATION_COUNT_FILE = 'wdk-e2e-user-operations.json'
 const send = trackSend()
 const CHAIN_ID = 11155111n
 const PRODUCTION_CHAIN_ID = 137n
@@ -111,6 +114,7 @@ const FLOW_TIMEOUTS = {
   'buy-1-widget.yaml': 450_000,
   'sell-1-widget.yaml': 720_000,
   'sell-1-widget-saved-iban.yaml': 720_000,
+  'sell-2-review.yaml': 180_000,
   'sell-2-send.yaml': 360_000,
   'sell-2-reject.yaml': 210_000,
   'cleanup.yaml': 120_000
@@ -129,7 +133,7 @@ const PRODUCTION_RECORD_FIELDS = [
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
   'account', 'depositAddress', 'apiDepositAddress', 'sellRouteId', 'ibanCountryAndClearing', 'asset', 'mode',
   'userOperationHash', 'hash', 'block', 'paymaster', 'actualGasCost', 'actualGasUsed', 'feePaidBy', 'bundlerHost', 'polBalance',
-  'balances', 'walletConfirmations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
+  'balances', 'walletConfirmations', 'userOperations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
 const PURCHASE_RECORD_FIELDS = [
@@ -174,6 +178,7 @@ const SALE_NOT_REHEARSED = [
   'send-review-screenshot',
   'send-success-screenshot',
   'wallet-confirmation-count',
+  'wallet-user-operation-count',
   'backend-wait',
   'installed-bundle',
   'wallet-state'
@@ -1400,11 +1405,22 @@ function saleFlowShots () {
   return FLOW_SHOTS
 }
 
+// The production sale or rejection amount as run values: the --amount text, or the amount a sale
+// rehearsal read from the chain, in every rendering the wallet and DFX screens use (amountRenderings).
+function saleAmountValues () {
+  if (purchaseMode() || !productionTarget()) return []
+  const { decimals } = selectedAsset()
+  const text = typeof state.options.amount === 'string'
+    ? state.options.amount
+    : typeof state.options.amountBase === 'bigint' ? assetDecimal(state.options.amountBase, decimals) : null
+  return text === null ? [] : amountRenderings(text, decimals)
+}
+
 async function assertShotRedacted (file, source, deadline = state.runDeadline) {
   const { account, hash, userOperationHash, depositAddress, payoutFrom, paymaster, externalTransactionId, asset, backend } = state.evidence
   const contract = asset === 'USDT' ? (productionTarget() ? PRODUCTION_USDT : USDT) : undefined
   const values = [account, hash, userOperationHash, depositAddress, payoutFrom, paymaster, externalTransactionId, asset, contract,
-    backend?.uid, backend?.id, 'EUR', ...(productionTarget() ? ['Polygon', 'POL'] : ['Ethereum', 'Sepolia', 'ETH'])]
+    backend?.uid, backend?.id, 'EUR', ...(productionTarget() ? ['Polygon', 'POL'] : ['Ethereum', 'Sepolia', 'ETH']), ...saleAmountValues()]
   const scan = (command, args) => {
     if (state.interrupted) throw new CheckError('interrupted', 'run interrupted during screenshot scanning')
     return runCapture(command, args, 'ignore', { deadline })
@@ -1427,6 +1443,22 @@ function assertShotUnchanged (item) {
 function discardCopiedShots () {
   for (const dest of state.copiedShots.splice(0)) {
     try { unlinkSync(dest) } catch (error) { cleanupWarning(error) }
+  }
+}
+
+// Screenshots taken before the confirm tap are scanned as soon as they exist, with the same call and
+// values as copyShots, so a refusal ends the run before anything is sent. copyShots scans them again.
+async function assertPreSendShots (names) {
+  for (const name of names) {
+    const item = state.screenshots.find(shot => shot.file === name)
+    if (!item) throw new CheckError('screenshots', `nothing sent: ${name} is missing`)
+    try {
+      await assertShotRedacted(item.file, state.shotSources.get(item.file))
+      assertShotUnchanged(item)
+    } catch (error) {
+      if (error instanceof CheckError && error.failedCheck === 'screenshots') throw new CheckError('screenshots', `nothing sent: ${error.message}`)
+      throw error
+    }
   }
 }
 
@@ -2786,6 +2818,28 @@ function sameProductionBalances (before, after) {
   if (after.depositAsset !== before.depositAsset) throw new CheckError('balance-deposit-asset', 'deposit asset balance changed')
 }
 
+// The starter's count of the sponsored user operations it signed and submitted for this account,
+// read from its data container. Null when the container, the file or its content cannot be read.
+async function readUserOperationCount (account) {
+  try {
+    const container = await runCapture('xcrun', ['simctl', 'get_app_container', state.udid, BUNDLE_ID, 'data'], 'ignore')
+    const dir = container.code === 0 ? oneLine(container.stdout) : ''
+    if (!isAbsolute(dir)) return null
+    const text = await readFile(join(dir, 'Documents', USER_OPERATION_COUNT_FILE), { encoding: 'utf8', flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK })
+    return parseUserOperationCount(text, account)
+  } catch (error) {
+    if (error instanceof CheckError && error.failedCheck === 'interrupted') throw error
+    return null
+  }
+}
+
+// Before flow 2 an unreadable count means the run did not start: nothing was sent.
+async function userOperationCountBeforeFlow2 (prelude) {
+  const count = await readUserOperationCount(prelude.account)
+  if (count === null) throw new NotRunError('not run: the wallet user operation count in the app data container cannot be read; nothing sent')
+  return count
+}
+
 function rejectFlowShots () {
   // Production flow 1 takes no screenshot: the widget can already show the payout account.
   return productionTarget() ? ['send-review.png', 'send-rejected.png'] : REJECT_FLOW_SHOTS
@@ -2803,6 +2857,7 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   const before = production
     ? await productionRejectBalances(prelude, depositAddress, fromBlock)
     : await rejectBalances(prelude, depositAddress, fromBlock)
+  const userOperationsBefore = production ? await userOperationCountBeforeFlow2(prelude) : undefined
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   // The rejection drives the same review screen as a send. From here the attempt counts as possibly
   // sent, like the send path: the account lock is kept unless the checks below prove that nothing left.
@@ -2819,15 +2874,27 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   const nonceAfter = await confirmedNonce(prelude.provider, prelude.account, toBlock)
   const noncePending = await pendingNonce(prelude.provider, prelude.account)
   const entryNonceAfter = production ? await entryPointNonce(prelude, toBlock) : undefined
+  // A sponsored user operation that the bundler still holds moves no nonce and no balance by toBlock;
+  // the wallet counts every user operation it signs and submits, so that count must be unchanged.
+  const userOperationsAfter = production ? await readUserOperationCount(prelude.account) : undefined
   state.evidence.observation = { fromBlock, toBlock, minutes: options.follow }
   state.evidence.nonce = {
     before: nonceBefore.toString(),
     after: nonceAfter.toString(),
     pendingAfter: noncePending.toString(),
-    ...(production ? { entryPointBefore: entryNonceBefore.toString(), entryPointAfter: entryNonceAfter.toString() } : {})
+    ...(production
+      ? {
+          entryPointBefore: entryNonceBefore.toString(),
+          entryPointAfter: entryNonceAfter.toString(),
+          walletUserOperationsBefore: userOperationsBefore,
+          walletUserOperationsAfter: userOperationsAfter
+        }
+      : {})
   }
   if (nonceAfter !== nonceBefore || noncePending !== nonceAfter) throw new CheckError('nonce', 'nonce changed')
   if (production && entryNonceAfter !== entryNonceBefore) throw new CheckError('nonce', 'EntryPoint nonce changed')
+  if (production && userOperationsAfter === null) throw new CheckError('user-operations', 'the wallet user operation count cannot be read after the observation window')
+  if (production && userOperationsAfter !== userOperationsBefore) throw new CheckError('user-operations', 'the wallet signed or submitted a user operation during the rejection')
   if (production) {
     const after = await productionRejectBalances(prelude, depositAddress, toBlock)
     state.evidence.balances = productionRejectRows(prelude.account, depositAddress, before, after)
@@ -2846,8 +2913,13 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   })
   state.evidence.backend = { newSaleRows: fresh.length, baselineRows: baseline.length }
   if (fresh.length !== 0) throw new CheckError('backend-no-sale', `found ${fresh.length} new ${asset.symbol} sales`)
-  // Nonces, balances and the backend list show that nothing was sent: the account lock may be released.
-  send.settleRejected()
+  // Nonces, balances, the backend list and, on production, the wallet's user operation count show
+  // that nothing was sent: the account lock may be released.
+  if (production) {
+    if (!send.settleRejected(userOperationsBefore, userOperationsAfter)) throw new CheckError('user-operations', 'the wallet user operation count changed')
+  } else {
+    send.settleRejectedPlainAccount()
+  }
   await assertClosed(prelude)
   await rejectShotSet(rejectFlowShots())
 }
@@ -2888,7 +2960,9 @@ async function saleSession (seed, rpc) {
     state.fiat = fiat
     // sell() returns a widget URL without creating an order.
     // The amount is only amount-in on that URL. The rehearsed sale amount comes from the chain, later.
-    ;({ sellUrl } = await fiat.sell({ cryptoAsset: 'USDT', fiatCurrency: 'EUR', cryptoAmount: USDT_AMOUNT }))
+    // The session is opened for the selected asset, one unit of it.
+    const asset = selectedAsset()
+    ;({ sellUrl } = await fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount: 10n ** BigInt(asset.decimals) }))
   } catch {
     throw new CheckError('backend-auth', 'production sign-in failed')
   }
@@ -2914,7 +2988,7 @@ async function purchaseSession (seed, rpc, fiatCents) {
     const fiat = account.getFiatProtocol('dfx')
     state.fiat = fiat
     ;({ buyUrl } = await fiat.buy({
-      cryptoAsset: 'USDT',
+      cryptoAsset: selectedAsset().symbol,
       fiatCurrency: 'EUR',
       fiatAmount: BigInt(fiatCents),
       config: { network: 'polygon' }
@@ -3394,6 +3468,8 @@ async function sendAndCheck (prelude) {
   }
   state.evidence.depositAddress = depositAddress
   await bindDepositAddress(session, iban, depositAddress)
+  // Sepolia flow 1 takes sell-widget-open; it is scanned with the bound deposit address before flow 2 starts.
+  if (state.shotSources.has('sell-widget-open.png')) await assertPreSendShots(['sell-widget-open.png'])
   assertNoForeignMaestro(true)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   if (options.reject) {
@@ -3401,6 +3477,15 @@ async function sendAndCheck (prelude) {
     return
   }
   const flowEnv = sendFlowEnv(depositRaw)
+  const userOperationsBefore = production ? await userOperationCountBeforeFlow2(prelude) : undefined
+  if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
+  // Flow 2 stops on the review screen. Its screenshot is scanned here, before the confirm tap,
+  // so a refused screen ends the run with nothing sent.
+  const review = await runFlow(join(flowDir, 'sell-2-review.yaml'), flowEnv)
+  if (review.confirmations !== 0) throw new CheckError('wallet-confirmations', `completed send-confirm taps before the review scan: ${review.confirmations}`, state.failedStep)
+  if (review.code !== 0) throw new CheckError('flow-2', 'nothing sent', state.failedStep)
+  await assertPreSendShots(['send-review.png'])
+  assertNoForeignMaestro(true)
   const nonceBefore = production ? undefined : await pendingNonce(prelude.provider, prelude.account)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   send.begin()
@@ -3414,6 +3499,16 @@ async function sendAndCheck (prelude) {
   const hash = await readSuccessHash()
   if (productionTarget()) state.evidence.userOperationHash = hash
   else state.evidence.hash = hash
+  if (production) {
+    // Exactly the one user operation of this confirmation; the account lock stays held otherwise.
+    send.noteHash(hash)
+    const userOperationsAfter = await readUserOperationCount(prelude.account)
+    state.evidence.userOperations = { before: userOperationsBefore, after: userOperationsAfter }
+    if (userOperationsAfter === null) throw new CheckError('user-operations', 'the wallet user operation count cannot be read after the send')
+    if (userOperationsAfter !== userOperationsBefore + 1) {
+      throw new CheckError('user-operations', `the wallet user operation count rose by ${userOperationsAfter - userOperationsBefore}, not by one`)
+    }
+  }
   if (productionTarget()) await checkSponsoredChain(prelude, hash, depositAddress)
   else if (selectedAsset().symbol === 'ETH') await checkEthChain(prelude, hash, depositAddress, nonceBefore)
   else await checkChain(prelude, hash, depositAddress, nonceBefore)
@@ -3457,6 +3552,9 @@ function assertRejectedPass (body) {
   }
   if (productionTarget() && (typeof body.nonce.entryPointBefore !== 'string' || body.nonce.entryPointBefore !== body.nonce.entryPointAfter)) {
     throw new CheckError('nonce', 'EntryPoint nonce changed or was not read')
+  }
+  if (productionTarget() && (!Number.isSafeInteger(body.nonce.walletUserOperationsBefore) || body.nonce.walletUserOperationsBefore !== body.nonce.walletUserOperationsAfter)) {
+    throw new CheckError('user-operations', 'the wallet user operation count changed or was not read')
   }
   const balanceCount = !productionTarget() && asset.symbol === 'ETH' ? 2 : 3
   if (!Array.isArray(body.balances) || body.balances.length !== balanceCount || body.balances.some(row => !row || row.before !== row.after)) {
@@ -3613,6 +3711,9 @@ function assertPass (body) {
     return
   }
   if (body.walletConfirmations !== 1) throw new CheckError('wallet-confirmations', 'walletConfirmations is not 1')
+  if (productionTarget() && (!Number.isSafeInteger(body.userOperations?.before) || body.userOperations.after !== body.userOperations.before + 1)) {
+    throw new CheckError('user-operations', 'the wallet user operation count did not rise by exactly one')
+  }
   if (body.walletStateCleared !== true) throw new CheckError('cleanup', 'wallet state was not cleared')
   const asset = selectedAsset()
   if (body.asset !== asset.symbol || body.mode !== 'sale') throw new CheckError('record', 'asset or mode is wrong')
