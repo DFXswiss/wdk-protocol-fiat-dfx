@@ -49,6 +49,15 @@ export function displayAmount (amount, decimals) {
   if (!Number.isFinite(number) || new Decimal(number.toString()).toFixed() !== result) {
     throw new ValueError('amount exceeds the precision the DFX API accepts')
   }
+  // The quote echoes this amount, as plain text or as a JavaScript number, which uses exponent form
+  // below 1e-6 and from 1e21. Accept only amounts whose number rendering passes the response parser
+  // (exponent at most 40). With at most 17 significant digits that also keeps the plain rendering
+  // within the parser's 64 characters, so a valid echo is never refused.
+  try {
+    decimal(number.toString())
+  } catch {
+    throw new ValueError('amount exceeds the precision the DFX API accepts')
+  }
   return result
 }
 

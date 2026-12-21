@@ -151,7 +151,7 @@
       "component": "Account signature",
       "status": "fake — fixed signature",
       "statusKind": "fake",
-      "mechanism": "[ref 0] resolves sign to the string dummy-signature, which is not a recoverable signature. [ref 1] resolves signTypedData to 65 bytes of ab, and the buy posts that string when Safe prediction throws. [ref 2] resolves sign to one of four unrecoverable strings and posts that string. [ref 3] builds hex and DER-shaped strings that are not produced by a key in the test. [ref 4] resolves sign to the case's string and posts the encoded form. [ref 5] resolves sign to malformed EVM recovery strings, including 65-byte hex, and posts them unchanged.",
+      "mechanism": "[ref 0] resolves sign to the string dummy-signature, which is not a recoverable signature. [ref 1] resolves signTypedData to 65 bytes of ab, and the buy posts that string when Safe prediction throws; [ref 6] replaces SafeAccountV0_3_0.createAccountAddress with a mock that throws invalid owner, to force that fallback. [ref 2] resolves sign to one of four unrecoverable strings and posts that string. [ref 3] builds hex and DER-shaped strings that are not produced by a key in the test. [ref 4] resolves sign to the case's string and posts the encoded form. [ref 5] resolves sign to malformed EVM recovery strings, including 65-byte hex, and posts them unchanged.",
       "insteadOf": "a signature produced by the account's key",
       "doesNotProve": "A green run does not prove that the account's key produced these signatures.",
       "refs": [
@@ -220,6 +220,18 @@
           "anchor": [
             "test.each([",
             "'', 'invalid', '0x' + '11'.repeat(64), '0x' + 'gg'.repeat(65),"
+          ],
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "tests/dfx-protocol.test.js",
+          "anchor": [
+            "const spy = jest.spyOn(SafeAccount030, 'createAccountAddress').mockImplementation(() => {",
+            "throw new Error('invalid owner')"
           ],
           "span": 2,
           "style": {

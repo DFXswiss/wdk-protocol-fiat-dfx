@@ -108,6 +108,22 @@ function optionalString (value, name) {
   }
 }
 
+// Rejects null, arrays, primitives and class instances before any field is read.
+function plainObject (value, name) {
+  // An array's prototype is Array.prototype, so arrays fail this check as well.
+  const prototype = value !== null && typeof value === 'object' ? Object.getPrototypeOf(value) : undefined
+  if (prototype !== Object.prototype && prototype !== null) {
+    throw new ValueError(`${name} must be a plain object`)
+  }
+  return value
+}
+
+function tradeOptions (options) {
+  plainObject(options, 'options')
+  if (options.config !== undefined) plainObject(options.config, 'config')
+  return options
+}
+
 function localOrigin (value, name) {
   const message = `${name} must be an HTTP(S) loopback origin (localhost, 127.0.0.1 or [::1])`
   if (typeof value !== 'string' || !/^https?:\/\/(?:localhost|127\.0\.0\.1|\[::1\])(?::\d+)?\/?(?![\s\S])/i.test(value)) {
@@ -232,6 +248,7 @@ export default class DfxProtocol extends FiatProtocol {
    * @overload
    * @param {undefined} [account] - Omit to access only quotes and supported lists.
    * @param {DfxProtocolConfig} [config] - API and widget configuration (default: `{}`).
+   * @throws {ValueError} If config is null, an array, a primitive or not a plain object.
    * @throws {ValueError} If environment is not production, sandbox or local.
    * @throws {ValueError} If local apiUrl is missing or is not an HTTP(S) loopback origin.
    * @throws {ValueError} If local appUrl is missing or is not an HTTP(S) loopback origin.
@@ -250,6 +267,7 @@ export default class DfxProtocol extends FiatProtocol {
    * @overload
    * @param {IWalletAccountReadOnly} readOnlyAccount - Read-only account; buy/sell throw AccountRequiredError and getTransactionDetail throws ProviderError.
    * @param {DfxProtocolConfig} [config] - API and widget configuration (default: `{}`).
+   * @throws {ValueError} If config is null, an array, a primitive or not a plain object.
    * @throws {ValueError} If environment is not production, sandbox or local.
    * @throws {ValueError} If local apiUrl is missing or is not an HTTP(S) loopback origin.
    * @throws {ValueError} If local appUrl is missing or is not an HTTP(S) loopback origin.
@@ -268,6 +286,7 @@ export default class DfxProtocol extends FiatProtocol {
    * @overload
    * @param {IWalletAccount} signingAccount - Account used to sign DFX authentication messages.
    * @param {DfxProtocolConfig} [config] - API and widget configuration (default: `{}`).
+   * @throws {ValueError} If config is null, an array, a primitive or not a plain object.
    * @throws {ValueError} If environment is not production, sandbox or local.
    * @throws {ValueError} If local apiUrl is missing or is not an HTTP(S) loopback origin.
    * @throws {ValueError} If local appUrl is missing or is not an HTTP(S) loopback origin.
@@ -281,6 +300,7 @@ export default class DfxProtocol extends FiatProtocol {
    * @throws {ValueError} If language is supplied but is empty or whitespace-only.
    */
   constructor (account, config = {}) {
+    plainObject(config, 'config')
     super(account)
     const environment = config.environment === undefined ? 'production' : config.environment
     if (environment !== 'production' && environment !== 'sandbox' && environment !== 'local') {
@@ -473,6 +493,7 @@ export default class DfxProtocol extends FiatProtocol {
    * @throws {ProviderError} If the response cannot be resolved.
    */
   async getTransactionDetail (txId, options = {}) {
+    plainObject(options, 'options')
     const idType = options.idType === undefined ? 'uid' : options.idType
     if (idType !== 'uid' && idType !== 'externalTransactionId') throw new ValueError("idType must be 'uid' or 'externalTransactionId'")
     if (idType === 'externalTransactionId') externalTransactionId(txId)
@@ -635,6 +656,7 @@ export default class DfxProtocol extends FiatProtocol {
 
   /** @private */
   async _trade (direction, options, widget = false) {
+    tradeOptions(options)
     const isFiat = options.fiatAmount !== undefined
     if (isFiat === (options.cryptoAmount !== undefined)) throw new ValueError('Exactly one of fiatAmount and cryptoAmount must be supplied')
     const amount = positiveAmount(isFiat ? options.fiatAmount : options.cryptoAmount)
@@ -727,6 +749,7 @@ export default class DfxProtocol extends FiatProtocol {
 
   /** @private */
   async _widget (direction, options) {
+    tradeOptions(options)
     if (!this._hasAccount()) throw new AccountRequiredError('A signing account is required for buy and sell')
     const { asset, currency, source, amount } = await this._trade(direction, options, true)
     const address = await this._accountCall(direction, 'getAddress')

@@ -1,6 +1,6 @@
 {
   "title": "Sale in a wallet user interface",
-  "scope": "e2e/wallet-ui/ runs two targets from the patched starter wallet. The default target sells 1 USDT or 0.0001 ETH on Sepolia. --target production-polygon sells the given USDT amount on Polygon against the production API [ref 2] and binds the runner protocol to environment production [ref 3]. The runner reads the transaction list [ref 0] and keeps the row whose inputTxId is that hash [ref 1]. It does not send the hash in that request. The chain transfer, the wallet send and that recognition are executed. --target production-polygon uses the production API and the account holder's saved bank account [ref 4] with the same patched wallet, Maestro and simulator. On both targets observation of the sale ends at booking (PayoutInProgress or Completed). The bank payout is not observed. The runner also has a purchase mode (--buy) [ref 5] and a read-only rehearsal (--rehearse) [ref 6].",
+  "scope": "e2e/wallet-ui/ runs two targets from the patched starter wallet. The default target sells 1 USDT or 0.0001 ETH on Sepolia; since the DFX API lists Sepolia USDT and ETH with sellable: false, that target ends as not run at preflight. --target production-polygon buys and sells USDT or native POL on Polygon against the production API [ref 2] and binds the runner protocol to environment production [ref 3]. The runner reads the transaction list [ref 0] and keeps the row whose inputTxId is that hash [ref 1]. It does not send the hash in that request. The chain transfer, the wallet send and that recognition are executed. --target production-polygon uses the production API and the account holder's saved bank account [ref 4] with the same patched wallet, Maestro and simulator. Observation of a sale ends at booking: PayoutInProgress or Completed on Sepolia, Completed on production. The bank payout is not observed. The runner also has a purchase mode (--buy) [ref 5], a rejection mode (--reject) on both targets, and a read-only rehearsal (--rehearse) [ref 6].",
   "refs": [
     {
       "file": "e2e/wallet-ui/run-sale.mjs",
@@ -96,7 +96,7 @@
       "component": "WDK starter wallet",
       "status": "fake — patched starter, not the released wallet",
       "statusKind": "fake",
-      "mechanism": "[ref 0] points Ethereum at @tetherto/wdk-wallet-evm instead of @tetherto/wdk-wallet-evm-7702-gasless. [ref 1] removes the Ethereum bundler and paymaster URLs. [ref 2] adds Sell. [ref 3] opens the sell page in a WebView and does not inject a provider. [ref 4] shows an Ethereum token fee in ETH and does not add it to the token total. [ref 5] adds the confirm test id on the send review button. [ref 6] adds Sell ETH.",
+      "mechanism": "[ref 0] points Ethereum at @tetherto/wdk-wallet-evm instead of @tetherto/wdk-wallet-evm-7702-gasless. [ref 1] removes the Ethereum bundler and paymaster URLs. [ref 2] adds Sell. [ref 3] opens the sell page in a WebView and does not inject a provider. [ref 4] shows an Ethereum token fee in ETH and does not add it to the token total. [ref 5] adds the confirm test id on the send review button. [ref 6] adds Sell ETH. [ref 7] adds native POL on Polygon, sent by the gasless account as the value of a sponsored user operation.",
       "insteadOf": "the unmodified released WDK starter wallet, with Ethereum on the gasless package",
       "doesNotProve": "A green run does not prove the sale in an unpatched or released wallet.",
       "refs": [
@@ -144,11 +144,12 @@
           "file": "e2e/wallet-ui/starter.patch",
           "anchor": [
             "+          <WebView",
+            "+            key={requestKey ?? undefined}",
             "+            source={{ uri: sellUrl }}",
             "+            style={{ flex: 1 }}",
             "+          />"
           ],
-          "span": 4,
+          "span": 5,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -188,6 +189,17 @@
             "+            onPress={() => router.push('/sell?asset=ETH')}"
           ],
           "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/starter.patch",
+          "anchor": [
+            "+        id: 'pol-polygon',"
+          ],
+          "span": 1,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -408,21 +420,30 @@
       "heading": null,
       "headingLevel": null,
       "component": "Bank payout of the sale",
-      "status": "not observed — the runner stops observing at PayoutInProgress or Completed",
+      "status": "not observed — the runner stops observing at PayoutInProgress or Completed on Sepolia and at Completed on production",
       "statusKind": "mixed",
-      "mechanism": "[ref 0] checks the booked payout and returns when the sale row is PayoutInProgress or Completed. The runner does not read a bank debit.",
+      "mechanism": "[ref 0] checks the booked payout at PayoutInProgress or Completed and returns when the sale row reaches a booked state, which [ref 1] defines as PayoutInProgress or Completed on Sepolia and Completed on production. The runner does not read a bank debit.",
       "insteadOf": "a bank transfer of the fiat amount to the payout account",
       "doesNotProve": "A green run does not prove that a bank paid the fiat amount.",
       "refs": [
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "if (row.state === 'PayoutInProgress' || row.state === 'Completed') {",
-            "assertBookedPayout(row)",
-            "return { row, booked: true }",
-            "}"
+            "if (row.state === 'PayoutInProgress' || row.state === 'Completed') assertBookedPayout(row)",
+            "if (bookedStates().includes(row.state)) return { row, booked: true }"
           ],
-          "span": 4,
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "return productionTarget() ? ['Completed'] : ['PayoutInProgress', 'Completed']"
+          ],
+          "span": 1,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -436,7 +457,7 @@
       "component": "Bank transfer of the purchase",
       "status": "real — the account holder pays the purchase by bank transfer by hand while the runner waits",
       "statusKind": "real",
-      "mechanism": "[ref 0] saves the purchase's external ID in the account lock before starting the widget flow. After the widget passes the asset and network assertions in [ref 2] and the exact EUR payment amount assertion in [ref 3], [ref 4] announces the wait for the account holder's bank transfer. [ref 1] keeps the new purchase row whose externalTransactionId is the id of this run. The runner syncs the private pass record and publishes it before clearing the pending purchase from the lock [ref 5]. Failures while the purchase is pending report that state and retain the account lock.",
+      "mechanism": "[ref 0] saves the purchase's external ID in the account lock before starting the widget flow. After the widget passes the asset and network assertions in [ref 2] and the exact EUR payment amount assertion in [ref 3], [ref 4] announces the wait for the account holder's bank transfer. [ref 1] keeps the new purchase row whose externalTransactionId is the id of this run. The runner syncs the private pass record and publishes it before clearing the pending purchase from the lock [ref 5]. The widget can show the payment details before the amount assertion passes; the account holder transfers only after [ref 4]. Failures while the purchase is pending report that state and retain the account lock.",
       "insteadOf": "the wallet user's own bank transfer",
       "doesNotProve": "A green run does not prove that the purchase works with another bank, amount or transfer type than the one the account holder used.",
       "refs": [
@@ -448,7 +469,7 @@
             "state.flow1Started = true",
             "const flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {",
             "BUY_CENTS: String(options.fiatCents),",
-            "BUY_EXT: externalId,"
+            "BUY_ASSET: selectedAsset().symbol,"
           ],
           "span": 6,
           "style": {
@@ -471,7 +492,7 @@
           "file": "e2e/wallet-ui/flow/buy-1-widget.yaml",
           "anchor": [
             "- assertVisible: \"^EUR$\"",
-            "- assertVisible: \"^USDT$\"",
+            "- assertVisible: \"^${BUY_ASSET}$\"",
             "- assertVisible: \"^Polygon$\""
           ],
           "span": 3,
@@ -548,9 +569,9 @@
         {
           "file": "e2e/wallet-ui/write-protocol.mjs",
           "anchor": [
-            "function assertRehearsal (record) {",
+            "function assertPass (record, mode, label) {",
             "if (Object.hasOwn(record, 'rehearsal') || record.result !== 'pass') {",
-            "fail('rehearsal', 'record is a rehearsal or not a passing run')"
+            "fail('rehearsal', `${label} record is a rehearsal or not a passing run`)"
           ],
           "span": 3,
           "style": {
@@ -562,7 +583,7 @@
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
             "if (options.send || options.rehearse) installSignalHandlers()",
-            "if (options.send) takeLock(simulatorLockPath())"
+            "if (options.send) takeSimulatorLock()"
           ],
           "span": 2,
           "style": {

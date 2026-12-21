@@ -40,8 +40,8 @@ appId: io.tether.wdk.starter.reactnative
 - extendedWaitUntil:
     notVisible: "Couldn't load"
     timeout: 60000
-# The purchase screen is opened by link because the home button opens /buy?amount=1100 with no external id. The link carries the amount in EUR cents and the per-run external id.
-- openLink: "wdkstarterreactnative://buy?amount=${BUY_CENTS}&ext=${BUY_EXT}"
+# The purchase screen is opened by link because the home button opens /buy?amount=1100 with no external id. The link carries the amount in EUR cents, the asset (USDT or POL) and the per-run external id.
+- openLink: "wdkstarterreactnative://buy?amount=${BUY_CENTS}&asset=${BUY_ASSET}&ext=${BUY_EXT}"
 # iOS asks once whether to open the deep link in the app; accept it so the widget can appear.
 - runFlow:
     when:
@@ -53,7 +53,7 @@ appId: io.tether.wdk.starter.reactnative
     visible: "You spend"
     timeout: 90000
 - assertVisible: "^EUR$"
-- assertVisible: "^USDT$"
+- assertVisible: "^${BUY_ASSET}$"
 - assertVisible: "^Polygon$"
 - assertNotVisible: '(?i).*[A-Z]{2}[\s\u00A0\u202F]?[0-9]{2}(?:[\s\u00A0\u202F]?[A-Z0-9]){11,30}.*'
 - takeScreenshot: buy-widget-open

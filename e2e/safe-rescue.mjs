@@ -1,8 +1,6 @@
 // Copyright 2026 DFX AG
 // SPDX-License-Identifier: Apache-2.0
 
-import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
 import {
   AbiCoder,
   Contract,
@@ -22,7 +20,7 @@ import { SafeAccountV0_3_0 } from 'abstractionkit'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import WalletManagerEvmErc4337, { WalletAccountReadOnlyEvmErc4337 } from '@tetherto/wdk-wallet-evm-erc-4337'
 import { acquireAccountLock, AccountLockError, trackSend } from './account-lock.mjs'
-import { isTransactionHash } from './dfx-live-io.mjs'
+import { isTransactionHash, readSigningSeed } from './dfx-live-io.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -117,18 +115,10 @@ function parseArgs (args) {
 }
 
 async function readSeedFile (path) {
-  let file
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) throw new Error()
-    const seed = (await file.readFile('utf8')).trim()
-    if (!seed) throw new Error()
-    return seed
+    return await readSigningSeed(path)
   } catch {
-    throw new Error('Seed file must be a non-empty regular file owned by the current user with owner-only permissions (for example 0600), and must not be a symlink.')
-  } finally {
-    if (file) await file.close().catch(() => {})
+    throw new Error('Seed file must be a non-empty regular file owned by the current user with mode 0600 or 0400, and must not be a symlink.')
   }
 }
 
@@ -236,7 +226,9 @@ async function waitForReceipt (provider, hash, timeout, send, owner, nonce) {
           getAddress(tx.from) !== owner || tx.nonce !== nonce) {
           throw new Error('Transaction does not match the owner and pending nonce of the send')
         }
-        return receipt
+        // The fee read is the second receipt read. It runs under the same absolute deadline.
+        const cost = await Promise.race([receiptCost(provider, receipt), timedOut])
+        if (cost && Date.now() < deadline) return { receipt, cost }
       }
     }
   } catch (error) {
@@ -427,8 +419,9 @@ async function main () {
       deploymentHash = acceptedHash(sent)
       send.noteHash(deploymentHash)
       process.stdout.write(`Deployment transaction: ${deploymentHash}` + '\n')
-      const deploymentReceipt = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs, send, owner, deploymentNonce)
-      deploymentCost = await receiptCost(provider, deploymentReceipt)
+      const deployment = await waitForReceipt(provider, deploymentHash, options.receiptTimeoutMs, send, owner, deploymentNonce)
+      const deploymentReceipt = deployment.receipt
+      deploymentCost = deployment.cost
       send.finish(deploymentReceipt.status)
       requireStatusOne(deploymentReceipt, 'Safe deployment')
       let deployedCode = '0x'
@@ -475,8 +468,7 @@ async function main () {
     const transferHash = acceptedHash(transferSent)
     send.noteHash(transferHash)
     process.stdout.write(`Transfer transaction: ${transferHash}` + '\n')
-    const transferReceipt = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs, send, owner, transferNonce)
-    const transferCost = await receiptCost(provider, transferReceipt)
+    const { receipt: transferReceipt, cost: transferCost } = await waitForReceipt(provider, transferHash, options.receiptTimeoutMs, send, owner, transferNonce)
     send.finish(transferReceipt.status)
     requireStatusOne(transferReceipt, 'Safe asset transfer')
 

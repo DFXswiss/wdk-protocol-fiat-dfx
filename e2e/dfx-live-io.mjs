@@ -58,12 +58,25 @@ function evidenceValues (values) {
   return allowed
 }
 
+// Explorer pages show public chain data: any hex with digits, with or without a UI label attached.
 function isHexEvidence (part, words) {
   if (!/\d/.test(part)) return false
   const isHex = value => HEX_PART.test(value.replace(/o/gi, '0'))
   return part.toLowerCase().split(TRUNCATION).every(piece =>
     isHex(piece) || words.some(word => piece.startsWith(word) && isHex(piece.slice(word.length))))
 }
+
+// Wallet and DFX screens: a hex piece passes only as a prefix or suffix of a run hex value,
+// with the tolerance of matchesRunHex, optionally behind an approved UI word.
+function isRunHexEvidence (part, words, hexValues) {
+  if (!/\d/.test(part)) return false
+  return part.toLowerCase().split(TRUNCATION).every(piece => matchesRunHex(piece, hexValues) ||
+    words.some(word => word !== '' && piece.startsWith(word) && matchesRunHex(piece.slice(word.length), hexValues)))
+}
+
+// Digit runs of eight or more digits on wallet and DFX screens are refused unless they are
+// a run value or a prefix or suffix of a run hex value.
+const LONG_DIGITS = /\d{8,}/g
 
 function matchesRunHex (part, hexValues, { forIbanCheck = false } = {}) {
   if (!/\d/.test(part)) return false
@@ -122,15 +135,28 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     })).join('')
     if (IBAN_SHAPED.test(remaining)) fail(`${kind}: IBAN-shaped text`)
   }
+  // Every kind, the explorer included: the known payout IBAN by its last eight characters
+  // (the whole IBAN contains them).
   const compactOcr = tokens.join('').replace(/[\p{P}\p{S}]/gu, '').toUpperCase()
   for (const value of [iban].flat()) {
-    const tail = value.replace(/\s/gu, '').toUpperCase().slice(-8)
+    const tail = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase().slice(-8)
     if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)}`)
   }
-  const permitted = part => words.includes(part.toLowerCase()) || /^\d+$/.test(part) || /^\p{L}{1,3}$/u.test(part) ||
-    (kind === 'explorer' && /^[\p{L}\p{N}]+$/u.test(part)) || isHexEvidence(part, words) || isRunValue(part)
+  const explorer = kind === 'explorer'
+  const longDigitsAllowed = text => explorer || [...text.matchAll(LONG_DIGITS)]
+    .every(([digits]) => runValues.has(digits) || matchesRunHex(digits, hexValues))
+  const permitted = part => {
+    if (words.includes(part.toLowerCase()) || /^\p{L}{1,3}$/u.test(part) || isRunValue(part)) return true
+    // Up to seven digits are amount, date or time fragments; longer digit parts must be run values.
+    if (/^\d+$/.test(part)) return part.length < 8 || longDigitsAllowed(part)
+    if (explorer) return /^[\p{L}\p{N}]+$/u.test(part) || isHexEvidence(part, words)
+    return isRunHexEvidence(part, words, hexValues)
+  }
   for (const token of tokens) {
-    if (NUMBER_TOKEN.test(token) || DATE_TOKEN.test(token) || TIME_TOKEN.test(token)) continue
+    if (NUMBER_TOKEN.test(token) || DATE_TOKEN.test(token) || TIME_TOKEN.test(token)) {
+      if (!longDigitsAllowed(token.replace(/[^\d]+/gu, ' '))) fail(`${kind}: refused OCR token with numbers`)
+      continue
+    }
     for (const part of token.match(EVIDENCE_PARTS) ?? []) {
       if (permitted(part)) continue
       for (const piece of part.split(TRUNCATION)) {
@@ -242,21 +268,56 @@ export async function readDfxJson (response) {
   }
 }
 
-async function readPrivateText (path, option) {
+export class PrivateFileError extends Error {}
+
+// Opens without blocking and without following a symlink, then checks the type before reading,
+// so a FIFO or device fails at once instead of hanging the open.
+export async function readPrivateBytes (path, option) {
   let file
   try {
     file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
     const stat = await file.stat()
     const mode = stat.mode & 0o7777
     if (!stat.isFile() || stat.uid !== process.getuid() || (mode !== 0o600 && mode !== 0o400)) throw new Error()
-    const text = (await file.readFile('utf8')).trim()
-    if (!text) throw new Error()
-    return text
+    const bytes = await file.readFile()
+    if (bytes.toString('utf8').trim() === '') {
+      bytes.fill(0)
+      throw new Error()
+    }
+    return bytes
   } catch {
-    throw new Error(`${option} must be a non-empty regular file owned by the current user with mode 0600 or 0400 and must not be a symlink`)
+    throw new PrivateFileError(`${option} must be a non-empty regular file owned by the current user with mode 0600 or 0400 and must not be a symlink`)
   } finally {
     if (file) await file.close().catch(() => {})
   }
+}
+
+async function readPrivateText (path, option) {
+  const bytes = await readPrivateBytes(path, option)
+  try {
+    return bytes.toString('utf8').trim()
+  } finally {
+    bytes.fill(0)
+  }
+}
+
+// One JSON-RPC POST with a deadline that also covers the body, read as a stream of at most 8 MiB.
+export async function postJsonRpc (url, payload, { timeout, headers = {} } = {}) {
+  if (!Number.isFinite(timeout) || timeout <= 0) throw new Error('JSON-RPC deadline reached')
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', accept: 'application/json', ...headers },
+    body: JSON.stringify(payload),
+    redirect: 'error',
+    signal: AbortSignal.timeout(timeout)
+  })
+  if (!response.ok) {
+    await response.body?.cancel().catch(() => {})
+    const error = new Error(`JSON-RPC returned HTTP ${response.status}`)
+    error.status = response.status
+    throw error
+  }
+  return readDfxJson(response)
 }
 
 export function readSigningSeed (path) {

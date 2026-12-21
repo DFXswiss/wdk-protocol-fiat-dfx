@@ -1,8 +1,6 @@
 // Copyright 2026 DFX AG
 // SPDX-License-Identifier: Apache-2.0
 
-import { constants } from 'node:fs'
-import { open } from 'node:fs/promises'
 import {
   AbiCoder,
   Contract,
@@ -21,7 +19,7 @@ import {
 import WalletManagerEvmErc4337 from '@tetherto/wdk-wallet-evm-erc-4337'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
 import { acquireAccountLock, AccountLockError, trackSend } from './account-lock.mjs'
-import { operationStart } from './dfx-live-io.mjs'
+import { operationStart, postJsonRpc, readSigningSeed } from './dfx-live-io.mjs'
 
 const DEFAULT_TOKEN = '0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913'
 
@@ -133,18 +131,10 @@ function parseArgs (args) {
 }
 
 async function readSeedFile (path) {
-  let file
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) throw new Error()
-    const seed = (await file.readFile('utf8')).trim()
-    if (!seed) throw new Error()
-    return seed
+    return await readSigningSeed(path)
   } catch {
-    throw new Error('Seed file must be a non-empty regular file owned by the current user with owner-only permissions (for example 0600), and must not be a symlink.')
-  } finally {
-    if (file) await file.close().catch(() => {})
+    throw new Error('Seed file must be a non-empty regular file owned by the current user with mode 0600 or 0400, and must not be a symlink.')
   }
 }
 
@@ -198,17 +188,16 @@ function quantity (value, source) {
   }
 }
 
+// Each preflight call has its own 30-second deadline, body included, and at most 8 MiB of response.
+const BUNDLER_PREFLIGHT_TIMEOUT_MS = 30_000
+
 async function bundlerRequest (url, method) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [] })
-  })
-  if (!response.ok) throw new Error(`Bundler ${method} failed with HTTP ${response.status}`)
   let body
   try {
-    body = await response.json()
-  } catch {
+    body = await postJsonRpc(url, { jsonrpc: '2.0', id: 1, method, params: [] }, { timeout: BUNDLER_PREFLIGHT_TIMEOUT_MS })
+  } catch (error) {
+    if (error?.status !== undefined) throw new Error(`Bundler ${method} failed with HTTP ${error.status}`)
+    if (error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError') throw new Error(`Bundler ${method} exceeded ${BUNDLER_PREFLIGHT_TIMEOUT_MS / 1000}s`)
     throw new Error(`Bundler ${method} returned no JSON-RPC object`)
   }
   if (!body || typeof body !== 'object') throw new Error(`Bundler ${method} returned no JSON-RPC object`)

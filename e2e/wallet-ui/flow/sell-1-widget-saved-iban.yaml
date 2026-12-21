@@ -41,7 +41,9 @@ appId: io.tether.wdk.starter.reactnative
     notVisible: "Couldn't load"
     timeout: 60000
 # The sale screen is opened by link because the Sell button has no amount. The screen, the module call and the widget are the same as after the button.
-- openLink: "wdkstarterreactnative://sell?amount=${SELL_AMOUNT}"
+# The runner sets SELL_QUERY: asset=USDT&amount=<base units>, or asset=POL&fiat=<EUR cents of the quote>
+# because a POL amount in wei above 0.009 POL is not a safe integer for the worklet bridge.
+- openLink: "wdkstarterreactnative://sell?${SELL_QUERY}"
 # iOS asks once whether to open the deep link in the app; accept it so the widget can appear.
 - runFlow:
     when:

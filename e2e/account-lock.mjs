@@ -1,9 +1,10 @@
 // Copyright 2026 DFX AG
 // SPDX-License-Identifier: Apache-2.0
 
+import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import {
-  closeSync, constants, fstatSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
+  closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync,
   readFileSync, realpathSync, renameSync, rmSync, unlinkSync, writeFileSync
 } from 'node:fs'
 import { hostname, userInfo } from 'node:os'
@@ -87,6 +88,10 @@ export function trackSend () {
     finish (status) {
       if (status === 0 || status === 1 || status === 0n || status === 1n) pending = false
     },
+    // A rejected transfer: called only after the nonces, the balances and the backend list
+    // showed that nothing was sent. Any other outcome keeps the attempt pending.
+    settleRejected () { pending = false },
+    get pending () { return pending },
     release (lock) { lock?.(pending || pendingPurchase !== undefined ? hashes : undefined, pendingPurchase) }
   }
 }
@@ -138,19 +143,37 @@ function heldLockError (lockPath, chainId, address, stat) {
   return new AccountLockError(`not run: account lock ${lockPath} is held${location}${details}. ${pending} Confirm the run has stopped, check the account's pending transactions and, for a smart account, the bundler's pending user operations. Once all operations are resolved, ${recovery}.`)
 }
 
+function syncDirectory (dir) {
+  const fd = openSync(dir, constants.O_RDONLY | constants.O_DIRECTORY)
+  try {
+    fsyncSync(fd)
+  } finally {
+    closeSync(fd)
+  }
+}
+
+// The owner record is on disk before it is published, and the publication is on disk
+// before this returns: fsync of the staged file, link or rename, then fsync of the lock directory.
 function publishOwner (root, lockPath, owner, replace = false) {
   const pending = mkdtempSync(join(root, '.wdk-account-lock-'))
   try {
     const stagedOwner = join(pending, 'owner.json')
-    writeFileSync(stagedOwner, JSON.stringify(owner), { flag: 'wx', mode: 0o600 })
+    const fd = openSync(stagedOwner, 'wx', 0o600)
+    try {
+      writeFileSync(fd, JSON.stringify(owner))
+      fsyncSync(fd)
+    } finally {
+      closeSync(fd)
+    }
     try {
       if (replace) renameSync(stagedOwner, lockPath)
       else linkSync(stagedOwner, lockPath)
-      return true
     } catch (error) {
       if (error.code === 'EEXIST') return false
       throw error
     }
+    syncDirectory(root)
+    return true
   } finally {
     try {
       rmSync(pending, { recursive: true, force: true })
@@ -243,6 +266,110 @@ export async function acquireAccountLock ({ chainId, account, script }) {
     if (error instanceof AccountLockError) throw error
     throw new AccountLockError('not run: cannot acquire account lock', { cause: error })
   }
+}
+
+// Start time of a process as the operating system reports it, or null when no such process runs.
+export function processStartTime (pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return null
+  try {
+    const text = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 10_000,
+      env: { ...process.env, LC_ALL: 'C' }
+    }).trim().replace(/\s+/g, ' ')
+    return text === '' ? null : text
+  } catch (error) {
+    if (error?.status === 1) return null
+    throw new AccountLockError('not run: the process list cannot be read to check the simulator lock owner')
+  }
+}
+
+function readSimulatorOwner (lockPath) {
+  const owner = readRecord(lockPath)
+  if (!Number.isSafeInteger(owner?.pid) || owner.pid <= 0 || typeof owner.host !== 'string' ||
+      typeof owner.script !== 'string' || typeof owner.processStart !== 'string' || owner.processStart === '' ||
+      typeof owner.token !== 'string') return null
+  return owner
+}
+
+function heldSimulatorLock (lockPath, reason) {
+  return new AccountLockError(`not run: simulator lock ${lockPath} is held (${reason}). Confirm that no wallet UI run or build is active before removing it by hand.`)
+}
+
+// One simulator lock for run-sale.mjs and build.sh: a file with the owner's PID, the start time
+// the operating system reports for that PID, host, script and token. A lock whose owner PID no
+// longer runs with that start time on this host is recovered under the guard file.
+export function acquireSimulatorLock ({ pid = process.pid, script }) {
+  const root = lockDirectory()
+  const lockPath = simulatorLockPath()
+  const processStart = processStartTime(pid)
+  if (processStart === null) throw new AccountLockError(`not run: process ${pid} does not run`)
+  const owner = { pid, processStart, host: hostname(), script, token: randomBytes(16).toString('hex') }
+  const release = () => {
+    const result = withGuard(`${lockPath}.guard`, () => {
+      if (readSimulatorOwner(lockPath)?.token !== owner.token) return false
+      unlinkSync(lockPath)
+      syncDirectory(root)
+      return true
+    })
+    if (result !== true) throw new Error(`simulator lock ${lockPath} was not released`)
+  }
+  if (publishOwner(root, lockPath, owner)) return { lockPath, token: owner.token, release }
+  const recovered = withGuard(`${lockPath}.guard`, () => {
+    const stat = lstatSync(lockPath, { throwIfNoEntry: false })
+    if (stat && stat.isDirectory()) throw heldSimulatorLock(lockPath, 'an older lock directory exists at this path; remove it with rmdir')
+    if (stat && !stat.isFile()) throw heldSimulatorLock(lockPath, 'a non-regular entry exists at this path')
+    if (stat) {
+      const current = readSimulatorOwner(lockPath)
+      if (!current) throw heldSimulatorLock(lockPath, 'the owner record cannot be read')
+      const details = `script ${JSON.stringify(current.script)}, PID ${current.pid}, host ${JSON.stringify(current.host)}`
+      if (current.host !== hostname()) throw heldSimulatorLock(lockPath, `${details}; owner is on another host`)
+      if (processStartTime(current.pid) === current.processStart) throw heldSimulatorLock(lockPath, `${details}; owner is running`)
+      unlinkSync(lockPath)
+      syncDirectory(root)
+      console.error(`Recovered simulator lock ${JSON.stringify(lockPath)}: owner ${details} no longer runs.`)
+    }
+    return publishOwner(root, lockPath, owner)
+  })
+  if (recovered === null) throw heldSimulatorLock(lockPath, 'its guard is held')
+  if (!recovered) throw heldSimulatorLock(lockPath, 'another run took it')
+  return { lockPath, token: owner.token, release }
+}
+
+function simulatorLockCli (args) {
+  const [action, ...rest] = args
+  const options = new Map()
+  for (let index = 0; index < rest.length; index += 2) {
+    if (options.has(rest[index]) || rest[index + 1] === undefined) return 2
+    options.set(rest[index], rest[index + 1])
+  }
+  const pid = Number(options.get('--owner-pid'))
+  if (!/^[1-9][0-9]*$/.test(options.get('--owner-pid') ?? '') || !Number.isSafeInteger(pid)) return 2
+  try {
+    if (action === 'acquire' && options.size === 2 && /^[A-Za-z0-9._-]{1,64}$/.test(options.get('--script') ?? '')) {
+      const lock = acquireSimulatorLock({ pid, script: options.get('--script') })
+      process.stdout.write(`${lock.token}\n`)
+      return 0
+    }
+    if (action === 'release' && options.size === 2 && /^[0-9a-f]{32}$/.test(options.get('--token') ?? '')) {
+      const lockPath = simulatorLockPath()
+      const result = withGuard(`${lockPath}.guard`, () => {
+        const current = readSimulatorOwner(lockPath)
+        if (current?.token !== options.get('--token') || current.pid !== pid) return false
+        unlinkSync(lockPath)
+        syncDirectory(lockDirectory())
+        return true
+      })
+      if (result === true) return 0
+      console.error(`Simulator lock ${JSON.stringify(lockPath)} was not released: it is not held by this owner, or its guard is held.`)
+      return 1
+    }
+  } catch (error) {
+    console.error(error instanceof AccountLockError ? error.message : 'simulator lock failed')
+    return 1
+  }
+  return 2
 }
 
 function parseRemovalArgs (args) {
@@ -338,4 +465,12 @@ function isEntryPoint () {
   }
 }
 
-if (isEntryPoint()) process.exitCode = removeAccountLock(process.argv.slice(2))
+if (isEntryPoint()) {
+  const args = process.argv.slice(2)
+  if (args[0] === '--simulator-lock') {
+    process.exitCode = simulatorLockCli(args.slice(1))
+    if (process.exitCode === 2) console.error('Usage: node e2e/account-lock.mjs --simulator-lock acquire --owner-pid <pid> --script <name> | release --owner-pid <pid> --token <token>')
+  } else {
+    process.exitCode = removeAccountLock(args)
+  }
+}

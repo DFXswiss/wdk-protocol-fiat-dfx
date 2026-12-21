@@ -24,7 +24,7 @@ import { chromium } from 'playwright'
 import { FAILED_STATES } from '../src/constants.js'
 import { numberText, parseNumbers } from '../src/json.js'
 import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
-import { captureEvidenceImage, isAllowedAddress, isTransactionHash, ObservedResponseLengthError, operationStart, profileHasAddress, readAllowedAddresses, readDfxJson, readDfxText, shortenedTx, stopEvidenceScans } from './dfx-live-io.mjs'
+import { captureEvidenceImage, isAllowedAddress, isTransactionHash, ObservedResponseLengthError, operationStart, profileHasAddress, postJsonRpc, readAllowedAddresses, readDfxJson, readDfxText, readSigningSeed, shortenedTx, stopEvidenceScans } from './dfx-live-io.mjs'
 
 const require = createRequire(import.meta.url)
 const repoRoot = fileURLToPath(new URL('..', import.meta.url))
@@ -221,8 +221,9 @@ function parseArgs (args) {
   if (!options.seedFile) throw new UsageError('Required argument missing: --seed-file <path>')
   if (!['USDT', 'ETH', 'all'].includes(options.asset)) throw new UsageError('--asset must be USDT, ETH or all')
   if (!['eoa', 'smart', 'all'].includes(options.account)) throw new UsageError('--account must be eoa, smart or all')
+  // Every account the run uses must be a listed sandbox test account, the EOA included.
+  if (!options.addressesFile) throw new UsageError('Required argument missing: --addresses-file <path>')
   if (options.account !== 'eoa') {
-    if (!options.addressesFile) throw new UsageError('A Safe requires --addresses-file <path>')
     if (!options.safeIndex || /\D/.test(options.safeIndex) || !Number.isSafeInteger(Number(options.safeIndex))) {
       throw new UsageError('A Safe requires --safe-index <n> as a non-negative safe integer')
     }
@@ -395,18 +396,10 @@ async function screenshotExplorer (tools, asset, number, step, hash) {
 }
 
 async function readPrivateFile (path, label) {
-  let file
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) throw new Error()
-    const text = (await file.readFile('utf8')).trim()
-    if (!text) throw new Error()
-    return text
+    return await readSigningSeed(path)
   } catch {
-    throw new NotRunError(`${label} must be a non-empty regular file owned by the current user with owner-only permissions (for example 0600), and must not be a symlink.`)
-  } finally {
-    if (file) await file.close().catch(() => {})
+    throw new NotRunError(`${label} must be a non-empty regular file owned by the current user with mode 0600 or 0400, and must not be a symlink.`)
   }
 }
 
@@ -1250,21 +1243,14 @@ async function sendOnce (account, spec, depositAddress) {
 }
 
 async function bundlerRequest (url, method) {
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [] }),
-    signal: AbortSignal.timeout(20_000),
-    redirect: 'error'
-  })
-  if (!response.ok) throw new Error(`Bundler ${method} returned HTTP ${response.status}`)
   let body
   try {
-    body = await response.json()
+    body = await postJsonRpc(url, { jsonrpc: '2.0', id: 1, method, params: [] }, { timeout: 20_000 })
   } catch (error) {
+    if (error?.status !== undefined) throw new Error(`Bundler ${method} returned HTTP ${error.status}`)
     throw new Error(`Bundler ${method} returned no JSON (${error.message})`)
   }
-  if (body.error || body.result === undefined) throw new Error(`Bundler ${method} failed`)
+  if (!body || typeof body !== 'object' || body.error || body.result === undefined) throw new Error(`Bundler ${method} failed`)
   return body.result
 }
 
@@ -1661,12 +1647,10 @@ async function main () {
   const options = parseArgs(process.argv.slice(2))
   const useSmart = options.account !== 'eoa'
   let allowedAddresses
-  if (useSmart) {
-    try {
-      allowedAddresses = await readAllowedAddresses(options.addressesFile, 'sandbox')
-    } catch (error) {
-      throw new UsageError(error.message)
-    }
+  try {
+    allowedAddresses = await readAllowedAddresses(options.addressesFile, 'sandbox')
+  } catch (error) {
+    throw new UsageError(error.message)
   }
   rememberSecret(options.rpc)
   rememberSecret(options.bundler)
@@ -1714,6 +1698,10 @@ async function main () {
     .registerProtocol('sepolia', 'dfx', DfxProtocol, { environment: 'sandbox', network: 'sepolia' })
   const account = await wdk.getAccount('sepolia', 0)
   const accountAddress = getAddress(await account.getAddress())
+  // The EOA signs in for an EOA sale and funds the Safe in every mode, so it is checked in every mode, before any sign-in.
+  if (!isAllowedAddress(allowedAddresses, accountAddress)) {
+    throw new NotRunError('not run: EOA account is not listed for sandbox in --addresses-file')
+  }
   if (options.send) {
     state.accountLocks.push(await acquireAccountLock({ chainId, account: accountAddress, script: 'real-sell.mjs' }))
   }

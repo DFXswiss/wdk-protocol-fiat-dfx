@@ -8,7 +8,7 @@ Run `npm ci` in the repository root for `signature-diff.mjs` and `bare-smoke.mjs
 npm ci
 ```
 
-Node.js 22 or newer. Browser flows and evidence capture require Chromium. Install it from this directory with `npx playwright install chromium`. Do not print a seed. A seed file must be a non-empty regular file owned by the current user, without group or other permission bits (for example mode `0600`), and not a symlink.
+Node.js 22 or newer. Browser flows and evidence capture require Chromium. Install it from this directory with `npx playwright install chromium`. Do not print a seed. A seed file must be a non-empty regular file owned by the current user with mode `0600` or `0400`, and not a symlink. Every script opens it without blocking and without following a symlink and checks the type before reading, so a FIFO or device fails at once instead of hanging.
 
 `DFX_ENV=production` selects production for `live-matrix.mjs` and `native-quotes.mjs`. Anything else, including an unset variable, selects the sandbox. Sandbox sign-in (`POST /v1/auth`) can create a DFX user. Production sign-in uses the same call on `api.dfx.swiss`.
 
@@ -73,7 +73,7 @@ Without `--send` the script quotes and opens the widget, and sends nothing. `--s
 
 `--seed-file` is required. `--out <file>` optionally writes the log to a new file with owner-only permissions; an error ends the log with a line containing `step: error` and `exitCode`. `--explorer <origin>` defaults to `https://eth-sepolia.blockscout.com` and must be an HTTP or HTTPS origin without credentials. `--follow` defaults to 0 and accepts integers from 0 to 240; a send requires at least 1. A send also takes the shared account lock for the EOA and, when selected, the Safe, in addition to any `--lock`.
 
-For `--account smart` or `--account all`, pass `--safe-index <n>` as a non-negative safe integer and `--addresses-file <path>` in the same format as for the live matrix. Before sign-in, the derived Safe address must match an entry in the `sandbox` array, ignoring case. This also applies without `--send`. An invalid allowlist file exits 2 and an unlisted Safe exits 3 before either selected account signs in.
+Every account mode needs `--addresses-file <path>` in the same format as for the live matrix. For `--account smart` or `--account all`, also pass `--safe-index <n>` as a non-negative safe integer. Before any sign-in, every address the run uses must match an entry in the `sandbox` array, ignoring case: the EOA in every mode (it signs in for an EOA sale and funds the Safe), and the derived Safe for `smart` and `all`. This also applies without `--send`. An invalid allowlist file exits 2 and an unlisted EOA or Safe exits 3 before either selected account signs in.
 
 The deposit-address balance in the receipt block must exceed the balance in the previous block by the amount sent, for an EOA and for a Safe. A mismatch exits 1. The sandbox list must contain one Sepolia row for that deposit hash. A Safe USDT transfer must fall in the identified operation's log range. The EntryPoint must emit BeforeExecution before the first UserOperationEvent, with boundary log indices strictly increasing. The confirmed payment information must quote EUR before sending. At `PayoutInProgress` or `Completed`, the payout must be positive EUR with at most two decimal places. The input amount is checked in token base units. If module detail or the booking page reaches Completed first, the script requires the same backend row to confirm the transition. The follow deadline also covers booking verification.
 
@@ -84,7 +84,7 @@ Exit 2 is usage. Exit 3 means the run did not start: an unusable seed file, dupl
 `--record` must not exist yet, must not be the seed file, and must not be `--out`. The file is created with owner-only permissions only after a passing send with a clean tree. Schema `dfx-real-run/v1`. Besides the lock entries in `~/.wdk-protocol-fiat-dfx/locks`, the script writes only the paths given with `--out`, `--screenshots` and `--record`, including temporary staging inside the screenshot directory. It does not check whether those paths are inside the git directory.
 
 ```sh
-node real-sell.mjs --seed-file /path/to/seed.txt --asset USDT --account eoa
+node real-sell.mjs --seed-file /path/to/seed.txt --addresses-file /path/to/addresses.json --asset USDT --account eoa
 node real-sell.mjs --seed-file /path/to/seed.txt --safe-index 0 --addresses-file /path/to/addresses.json \
   --send --confirm --follow 30 \
   --screenshots /path/to/shots --record /path/to/run.json --lock /path/to/lock
@@ -121,7 +121,7 @@ Sends a Base ERC-4337 user operation through a bundler when `--send` is set. Wit
 
 `--account` defaults to 0 and accepts decimal integers without leading zeroes through 2147483647. `--token` defaults to Base USDC and accepts a valid EVM address; `--native` selects ETH and cannot be combined with `--token`. `--all` is only for `--native` and cannot be combined with `--amount`; otherwise `--amount` is a decimal asset amount. `--max-fee` is an optional positive decimal ETH amount. `--fork-fund` is an optional positive decimal asset amount for a local RPC only, and supports only Base USDC when using a token. `--to` must be a valid nonzero address and, for tokens, must differ from the token contract. A confirmed send takes the shared account locks for the Safe and its EOA. With `--fork-fund`, both the RPC and bundler must use `127.0.0.1` or `localhost`.
 
-The ETH that leaves the Safe and its EntryPoint deposit together must equal the amount sent in ETH plus `actualGasCost` of the `UserOperationEvent`, exactly; a mismatch exits 1.
+The ETH that leaves the Safe and its EntryPoint deposit together must equal the amount sent in ETH plus `actualGasCost` of the `UserOperationEvent`, exactly; a mismatch exits 1. Each bundler preflight call (`eth_chainId`, `eth_supportedEntryPoints`) has a 30-second deadline that covers the response body, and the body is read as a stream of at most 8 MiB.
 
 ```sh
 node bundler-send.mjs --rpc https://mainnet.base.org --bundler https://example.invalid \
@@ -132,7 +132,7 @@ node bundler-send.mjs --rpc https://mainnet.base.org --bundler https://example.i
 
 Moves the full token or ETH balance of a Base Safe to `--to` when `--send` is set. Without `--send` it prints a dry run. `--rpc <url>` is required. `--seed-file <path>` or `WALLET_SIM_SEED_FILE` is required. There is no default RPC and no default seed file. `--send` requires `--confirm` equal to the Safe address. A missing `--rpc` or seed exits 2 without echoing the value. Other failures exit 1, except an unavailable account lock (exit 3) or an unresolved receipt deadline (exit 4).
 
-`--token` defaults to Base USDC and accepts a valid EVM address; `--native` selects ETH and cannot be combined with `--token`. `--fork-fund` is an optional positive decimal asset amount for a local RPC only, and supports only Base USDC when using a token. `--priority-fee-gwei` is optional and defaults to the RPC estimate. Both the supplied value and the estimate must be greater than 0 and at most 1 gwei. `--to` must be a valid nonzero address and, for tokens, must differ from the token contract. A confirmed send takes the shared account locks for the Safe and its EOA. Each accepted deployment or transfer hash is printed immediately. The runner waits up to ten minutes per receipt, or the positive number of minutes set by `--receipt-timeout-minutes`. On timeout it names the unresolved hash and leaves the account locks for recovery. Fee measurement requires a Base receipt with effective gas price, gas used and L1 fee. Its transaction hash, block hash, block number and status must agree with the confirmed receipt.
+`--token` defaults to Base USDC and accepts a valid EVM address; `--native` selects ETH and cannot be combined with `--token`. `--fork-fund` is an optional positive decimal asset amount for a local RPC only, and supports only Base USDC when using a token. `--priority-fee-gwei` is optional and defaults to the RPC estimate. Both the supplied value and the estimate must be greater than 0 and at most 1 gwei. `--to` must be a valid nonzero address and, for tokens, must differ from the token contract. A confirmed send takes the shared account locks for the Safe and its EOA. Each accepted deployment or transfer hash is printed immediately. The runner waits up to ten minutes per receipt, or the positive number of minutes set by `--receipt-timeout-minutes`. That one absolute deadline covers both receipt reads of a transaction, the confirmation and the fee receipt. On timeout it names the unresolved hash and leaves the account locks for recovery. Fee measurement requires a Base receipt with effective gas price, gas used and L1 fee. Its transaction hash, block hash, block number and status must agree with the confirmed receipt.
 
 The script reads two non-public WDK values (`_ownerAccount` and `_getInitCodeOverrides`) to check the owner and the predicted Safe. Those calls are not part of the module's public API.
 
@@ -143,7 +143,7 @@ node safe-rescue.mjs --rpc https://mainnet.base.org --to 0x000000000000000000000
 
 ## wallet-ui/
 
-`wallet-ui/` drives the patched WDK starter wallet on the iOS simulator. A confirmed run sells 1 USDT or 0.0001 ETH for EUR on Sepolia, and the sandbox must book that hash to `PayoutInProgress` or `Completed`, with a positive `outputAmount` in EUR cents and `outputAsset` EUR. A rejected run leaves the review screen: no confirm tap, nonce and balances unchanged, and no new sale of that asset.
+`wallet-ui/` drives the patched WDK starter wallet on the iOS simulator. On Sepolia a confirmed run sells 1 USDT or 0.0001 ETH for EUR, and the sandbox must book that hash to `PayoutInProgress` or `Completed`; since the DFX API lists Sepolia USDT and ETH with `sellable: false`, that target now ends as not run at preflight. On `production-polygon` the runner buys USDT or POL paid by bank transfer, sells USDT or POL from the sponsored smart account, and a confirmed sale must reach `Completed` within `--follow`. Booked sales need a positive `outputAmount` with at most two decimal places and `outputAsset` EUR. A rejected run, on either target, leaves the review screen: no confirm tap, nonces and balances unchanged, and no new sale of that asset.
 
 It is the sale confirmed in a wallet user interface. The other scripts do not ask a wallet user interface to confirm. Stand-ins for that run are declared in [docs/test-reality/](../docs/test-reality/).
 

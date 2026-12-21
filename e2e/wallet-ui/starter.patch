@@ -171,10 +171,10 @@ index 0000000..ec636e5
 +}
 diff --git a/src/app/buy/index.tsx b/src/app/buy/index.tsx
 new file mode 100644
-index 0000000..ac5e7c6
+index 0000000..ba919b2
 --- /dev/null
 +++ b/src/app/buy/index.tsx
-@@ -0,0 +1,122 @@
+@@ -0,0 +1,143 @@
 +import React, { useEffect, useRef, useState } from 'react';
 +import { View } from 'react-native';
 +import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -223,19 +223,29 @@ index 0000000..ac5e7c6
 +  return value;
 +}
 +
++// USDT on both targets. Native POL only on the production Polygon target.
++function parseBuyAsset(value: string | string[] | undefined): 'USDT' | 'POL' | null {
++  if (value === undefined || value === 'USDT') return 'USDT';
++  if (value === 'POL' && DFX_BINDING.target === 'production-polygon') return 'POL';
++  return null;
++}
++
 +export default function BuyScreen() {
 +  const router = useRouter();
-+  const params = useLocalSearchParams<{ amount?: string | string[]; ext?: string | string[] }>();
++  const params = useLocalSearchParams<{ amount?: string | string[]; ext?: string | string[]; asset?: string | string[] }>();
 +  const amountParam = params.amount;
 +  const fiatAmount = parseEurCents(amountParam);
 +  const externalId = parseExternalId(params.ext);
-+  const blocked = externalId === null
-+    ? 'External id must be 1-256 characters from A-Z, a-z, 0-9, dot, underscore, colon and hyphen'
-+    : fiatAmount === null
-+      ? (amountParam === undefined
-+        ? 'Amount is required'
-+        : 'Amount must be a positive safe integer in EUR cents')
-+      : null;
++  const cryptoAsset = parseBuyAsset(params.asset);
++  const blocked = cryptoAsset === null
++    ? 'Unsupported asset'
++    : externalId === null
++      ? 'External id must be 1-256 characters from A-Z, a-z, 0-9, dot, underscore, colon and hyphen'
++      : fiatAmount === null
++        ? (amountParam === undefined
++          ? 'Amount is required'
++          : 'Amount must be a positive safe integer in EUR cents')
++        : null;
 +  const activeIndex = useAccounts((s) => s.activeIndex);
 +  const wallet = useAccount({ network: DFX_BINDING.walletKey, accountIndex: activeIndex });
 +  const dfx = useProtocol<BuyCaller>({
@@ -244,37 +254,47 @@ index 0000000..ac5e7c6
 +    protocolType: 'fiat',
 +    protocolName: 'dfx',
 +  });
-+  const started = useRef(false);
-+  const [buyUrl, setBuyUrl] = useState<string | null>(null);
-+  const [error, setError] = useState<string | null>(null);
++  // The protocol object can change identity between renders; the request key decides when to ask again.
++  const dfxRef = useRef(dfx);
++  dfxRef.current = dfx;
++  // One request per account, validated parameters and external id. A page or error is shown only
++  // for the key it was requested for, so a changed key hides the old page in the same render, and a
++  // late answer of an older request is discarded.
++  const requestKey = blocked || !wallet.address
++    ? null
++    : JSON.stringify([wallet.address, activeIndex, cryptoAsset, fiatAmount, externalId ?? null]);
++  const [page, setPage] = useState<{ key: string; url: string | null; error: string | null } | null>(null);
 +
 +  useEffect(() => {
-+    if (fiatAmount === null || externalId === null || !wallet.address || started.current) return;
-+    started.current = true;
-+    dfx.buy({
-+      cryptoAsset: 'USDT',
++    if (requestKey === null || cryptoAsset === null || fiatAmount === null || externalId === null) return;
++    let current = true;
++    dfxRef.current.buy({
++      cryptoAsset,
 +      fiatCurrency: 'EUR',
 +      fiatAmount,
 +      config: externalId === undefined
 +        ? { network: DFX_BINDING.network }
 +        : { network: DFX_BINDING.network, externalTransactionId: externalId },
 +    }).then((result) => {
++      if (!current) return;
 +      const url = typeof result?.buyUrl === 'string' ? result.buyUrl : '';
-+      if (!url) {
-+        setError('Buy returned no URL');
-+        return;
-+      }
-+      setBuyUrl(url);
++      setPage(url ? { key: requestKey, url, error: null } : { key: requestKey, url: null, error: 'Buy returned no URL' });
 +    }).catch((caught: unknown) => {
-+      setError(buyErrorText(caught));
++      if (!current) return;
++      setPage({ key: requestKey, url: null, error: buyErrorText(caught) });
 +    });
-+  }, [wallet.address, dfx, fiatAmount, externalId]);
++    return () => {
++      current = false;
++    };
++  }, [requestKey]);
 +
 +  const done = () => {
 +    router.dismissTo('/(app)/(tabs)/wallet');
 +  };
 +
-+  const shown = blocked ?? error;
++  const shownPage = page !== null && page.key === requestKey ? page : null;
++  const buyUrl = shownPage?.url ?? null;
++  const shown = blocked ?? shownPage?.error ?? null;
 +
 +  return (
 +    <Screen edges={['top', 'bottom']}>
@@ -285,6 +305,7 @@ index 0000000..ac5e7c6
 +        ) : null}
 +        {buyUrl ? (
 +          <WebView
++            key={requestKey ?? undefined}
 +            testID="buy-webview"
 +            source={{ uri: buyUrl }}
 +            style={{ flex: 1 }}
@@ -320,10 +341,10 @@ index 0000000..ec2d8fa
 +}
 diff --git a/src/app/sell/index.tsx b/src/app/sell/index.tsx
 new file mode 100644
-index 0000000..4fd5176
+index 0000000..1ff63ed
 --- /dev/null
 +++ b/src/app/sell/index.tsx
-@@ -0,0 +1,123 @@
+@@ -0,0 +1,159 @@
 +import React, { useEffect, useRef, useState } from 'react';
 +import { View } from 'react-native';
 +import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -338,6 +359,12 @@ index 0000000..4fd5176
 + * string, and the fiat module rejects a string amount. The defaults are
 + * safe integers: 1 USDT in 6-decimal base units, and 0.0001 ETH in wei.
 + * A route amount, when present, is that crypto amount in base units.
++ *
++ * POL has 18 decimals, so any POL amount above 0.009 POL exceeds
++ * Number.MAX_SAFE_INTEGER wei and cannot cross the bridge as a number.
++ * A POL sale therefore opens the widget with `fiat`, the EUR target in
++ * cents (a positive safe integer). The wallet's send screen still sends
++ * the exact POL amount.
 + */
 +const ONE_USDT_BASE_UNITS = 1000000;
 +const ETH_BASE_UNITS = 100000000000000;
@@ -346,7 +373,8 @@ index 0000000..4fd5176
 +  sell: (options: {
 +    cryptoAsset: string;
 +    fiatCurrency: string;
-+    cryptoAmount: number;
++    cryptoAmount?: number;
++    fiatAmount?: number;
 +    config?: { network?: string };
 +  }) => Promise<{ sellUrl?: string } | undefined>;
 +};
@@ -363,7 +391,7 @@ index 0000000..4fd5176
 +  return trimmed;
 +}
 +
-+function parseBaseUnits(value: string | string[] | undefined): number | undefined | null {
++function parsePositiveInteger(value: string | string[] | undefined): number | undefined | null {
 +  if (value === undefined) return undefined;
 +  if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return null;
 +  const parsed = Number(value);
@@ -373,22 +401,39 @@ index 0000000..4fd5176
 +
 +export default function SellScreen() {
 +  const router = useRouter();
-+  const params = useLocalSearchParams<{ asset?: string | string[]; amount?: string | string[] }>();
++  const params = useLocalSearchParams<{ asset?: string | string[]; amount?: string | string[]; fiat?: string | string[] }>();
++  const production = DFX_BINDING.target === 'production-polygon';
 +  const sellEth = params.asset === 'ETH';
-+  const supportedAsset = params.asset === undefined || params.asset === 'USDT' || sellEth;
-+  const parsedAmount = parseBaseUnits(params.amount);
++  const sellPol = params.asset === 'POL';
++  const supportedAsset = params.asset === undefined || params.asset === 'USDT' || sellEth || sellPol;
++  const parsedAmount = parsePositiveInteger(params.amount);
++  const parsedFiat = parsePositiveInteger(params.fiat);
 +  const blocked = !supportedAsset
 +    ? 'Unsupported asset'
-+    : sellEth && DFX_BINDING.target === 'production-polygon'
++    : sellEth && production
 +      ? 'No native ETH sale on Polygon'
-+      : parsedAmount === null
-+        ? 'Amount must be a positive safe integer in base units'
-+        : null;
-+  const cryptoAmount = typeof parsedAmount === 'number'
-+    ? parsedAmount
-+    : sellEth
-+      ? ETH_BASE_UNITS
-+      : ONE_USDT_BASE_UNITS;
++      : sellPol && !production
++        ? 'No POL sale on Sepolia'
++        : sellPol
++          ? (params.amount !== undefined
++            ? 'POL takes fiat in EUR cents, not amount'
++            : parsedFiat === null || parsedFiat === undefined
++              ? 'Fiat must be a positive safe integer in EUR cents'
++              : null)
++          : params.fiat !== undefined
++            ? 'Only POL takes fiat'
++            : parsedAmount === null
++              ? 'Amount must be a positive safe integer in base units'
++              : null;
++  const cryptoAsset = sellPol ? 'POL' : sellEth ? 'ETH' : 'USDT';
++  const cryptoAmount = sellPol
++    ? null
++    : typeof parsedAmount === 'number'
++      ? parsedAmount
++      : sellEth
++        ? ETH_BASE_UNITS
++        : ONE_USDT_BASE_UNITS;
++  const fiatAmount = sellPol && typeof parsedFiat === 'number' ? parsedFiat : null;
 +  const activeIndex = useAccounts((s) => s.activeIndex);
 +  const wallet = useAccount({ network: DFX_BINDING.walletKey, accountIndex: activeIndex });
 +  const dfx = useProtocol<SellCaller>({
@@ -397,35 +442,46 @@ index 0000000..4fd5176
 +    protocolType: 'fiat',
 +    protocolName: 'dfx',
 +  });
-+  const started = useRef(false);
-+  const [sellUrl, setSellUrl] = useState<string | null>(null);
-+  const [error, setError] = useState<string | null>(null);
++  // The protocol object can change identity between renders; the request key decides when to ask again.
++  const dfxRef = useRef(dfx);
++  dfxRef.current = dfx;
++  // One request per account and validated parameters. A page or error is shown only for the key it
++  // was requested for, so a changed key hides the old page in the same render, and a late answer of
++  // an older request is discarded.
++  const requestKey = blocked || !wallet.address
++    ? null
++    : JSON.stringify([wallet.address, activeIndex, cryptoAsset, cryptoAmount, fiatAmount]);
++  const [page, setPage] = useState<{ key: string; url: string | null; error: string | null } | null>(null);
 +
 +  useEffect(() => {
-+    if (blocked || !wallet.address || started.current) return;
-+    started.current = true;
-+    dfx.sell({
-+      cryptoAsset: sellEth ? 'ETH' : 'USDT',
++    if (requestKey === null) return;
++    let current = true;
++    const amount = fiatAmount !== null ? { fiatAmount } : { cryptoAmount: cryptoAmount ?? undefined };
++    dfxRef.current.sell({
++      cryptoAsset,
 +      fiatCurrency: 'EUR',
-+      cryptoAmount,
++      ...amount,
 +      config: { network: DFX_BINDING.network },
 +    }).then((result) => {
++      if (!current) return;
 +      const url = typeof result?.sellUrl === 'string' ? result.sellUrl : '';
-+      if (!url) {
-+        setError('Sell returned no URL');
-+        return;
-+      }
-+      setSellUrl(url);
++      setPage(url ? { key: requestKey, url, error: null } : { key: requestKey, url: null, error: 'Sell returned no URL' });
 +    }).catch((caught: unknown) => {
-+      setError(sellErrorText(caught));
++      if (!current) return;
++      setPage({ key: requestKey, url: null, error: sellErrorText(caught) });
 +    });
-+  }, [wallet.address, dfx, sellEth, blocked, cryptoAmount]);
++    return () => {
++      current = false;
++    };
++  }, [requestKey]);
 +
 +  const done = () => {
 +    router.dismissTo('/(app)/(tabs)/wallet');
 +  };
 +
-+  const shown = blocked ?? error;
++  const shownPage = page !== null && page.key === requestKey ? page : null;
++  const sellUrl = shownPage?.url ?? null;
++  const shown = blocked ?? shownPage?.error ?? null;
 +
 +  return (
 +    <Screen edges={['top', 'bottom']}>
@@ -436,6 +492,7 @@ index 0000000..4fd5176
 +        ) : null}
 +        {sellUrl ? (
 +          <WebView
++            key={requestKey ?? undefined}
 +            source={{ uri: sellUrl }}
 +            style={{ flex: 1 }}
 +          />
@@ -477,10 +534,10 @@ index 9207831..da18c1c 100644
      </Screen>
    );
 diff --git a/src/app/send/index.tsx b/src/app/send/index.tsx
-index 8ac5024..99ce812 100644
+index 8ac5024..31ca5a3 100644
 --- a/src/app/send/index.tsx
 +++ b/src/app/send/index.tsx
-@@ -19,6 +19,13 @@ import { networkDisplayName } from '@/wdk/chains';
+@@ -19,6 +19,14 @@ import { networkDisplayName } from '@/wdk/chains';
   * reintroducing Receive's more detailed "· ERC-20 · gasless" wording —
   * consistency with Home, since this screen is effectively its sibling.
   */
@@ -488,13 +545,14 @@ index 8ac5024..99ce812 100644
 +  if (id === 'usdt-ethereum') return 'send-asset-usdt-ethereum';
 +  if (id === 'eth-ethereum') return 'send-asset-eth-ethereum';
 +  if (id === 'usdt-polygon') return 'send-asset-usdt-polygon';
++  if (id === 'pol-polygon') return 'send-asset-pol-polygon';
 +  return undefined;
 +}
 +
  export default function SendPick() {
    const router = useRouter();
    const theme = useTheme();
-@@ -68,6 +75,7 @@ export default function SendPick() {
+@@ -68,6 +76,7 @@ export default function SendPick() {
            {filtered.map((b, i) => (
              <Pressable
                key={b.token.id}
@@ -534,7 +592,7 @@ index 8dc267e..375061a 100644
   *
   * Account resolution: uses the person's REAL active account
   * (useAccounts().activeIndex) and the asset's real network — this directly
-@@ -60,6 +60,6 @@ export default function SendReview() {
+@@ -60,7 +60,7 @@ export default function SendReview() {
    const asset = ASSETS.find((a) => a.getId() === tokenId);
    const activeIndex = useAccounts((s) => s.activeIndex);
    const accountName = useAccounts((s) => s.names[activeIndex] ?? `Account ${activeIndex + 1}`);
@@ -542,6 +600,7 @@ index 8dc267e..375061a 100644
 +  const account = useAccount<QuoteExtension>({ network: asset?.getNetwork() ?? 'bitcoin', accountIndex: activeIndex });
    const { prices } = usePrices(asset ? [asset.getSymbol()] : []);
    const price = asset ? prices[asset.getSymbol()] : null;
+ 
 @@ -103,13 +103,20 @@ export default function SendReview() {
    const shortRecipient = `${recipient.slice(0, 6)}...${recipient.slice(-4)}`;
    const fiatValue = price ? new BigNumber(amount).multipliedBy(price).toFixed(2) : null;
@@ -651,7 +710,7 @@ index 011d4f8..9643f7b 100644
            value={words[i] ?? ''}
            onChangeText={(text) => handleChange(i, text)}
 diff --git a/src/wdk/networks.ts b/src/wdk/networks.ts
-index 5fdb982..8c227b1 100644
+index 5fdb982..78312b1 100644
 --- a/src/wdk/networks.ts
 +++ b/src/wdk/networks.ts
 @@ -1,5 +1,6 @@
@@ -719,7 +778,27 @@ index 5fdb982..8c227b1 100644
          symbol: 'USDT',
          name: 'Tether USD (Sepolia testnet)',
          decimals: 6,
-@@ -363,9 +373,10 @@ export const ASSET_MAP = new Map<string, AppAsset>(ASSETS.map((a) => [a.getId(),
+@@ -272,6 +282,19 @@ export const NETWORKS = [
+     explorerUrl: (h) => `https://polygonscan.com/tx/${h}`,
+     indexerBlockchain: 'polygon',
+     assets: [
++      // Native POL for the DFX POL purchase and sale on the production target.
++      // The gasless account sends it as the value of a sponsored user
++      // operation. The indexer has no token type "pol", so a POL transfer
++      // updates the balance and does not appear in Activity.
++      {
++        id: 'pol-polygon',
++        isNative: true,
++        address: null,
++        symbol: 'POL',
++        name: 'POL (Polygon)',
++        decimals: 18,
++        color: '#8247E5',
++      },
+       {
+         id: 'usdt-polygon',
+         isNative: false,
+@@ -363,9 +386,10 @@ export const ASSET_MAP = new Map<string, AppAsset>(ASSETS.map((a) => [a.getId(),
  
  /**
   * The one example delegation address the WDK docs give (for
@@ -733,7 +812,7 @@ index 5fdb982..8c227b1 100644
   */
  const EVM_DELEGATION_ADDRESS =
    process.env.EXPO_PUBLIC_EVM_DELEGATION_ADDRESS || '0xe6Cae83BdE06E4c305530e199D7217f42808555B';
-@@ -376,6 +387,19 @@ const EVM_DELEGATION_ADDRESS =
+@@ -376,6 +400,19 @@ const EVM_DELEGATION_ADDRESS =
   * what keeps RULE 1 intact while still sharing one builder across every
   * EVM network.
   */
@@ -753,10 +832,11 @@ index 5fdb982..8c227b1 100644
  function buildEvmConfig(
    network: string,
    evm: NonNullable<NetworkDefinition['evm']>,
-@@ -422,19 +446,74 @@ function buildBitcoinConfig(
+@@ -422,19 +459,74 @@ function buildBitcoinConfig(
    };
  }
  
+-export const wdkConfigs: WdkConfigs<BtcWalletConfig | Evm7702GaslessWalletConfig> = {
 +export type DfxTarget = 'sandbox-sepolia' | 'production-polygon';
 +
 +function resolveDfxBinding(): {
@@ -792,7 +872,6 @@ index 5fdb982..8c227b1 100644
 +  environment: 'sandbox' | 'production';
 +} = resolveDfxBinding();
 +
--export const wdkConfigs: WdkConfigs<BtcWalletConfig | Evm7702GaslessWalletConfig> = {
 +export const wdkConfigs: WdkConfigs<
 +  BtcWalletConfig | Evm7702GaslessWalletConfig | EvmWalletConfig
 +> = {
@@ -834,14 +913,31 @@ index 5fdb982..8c227b1 100644
  
  export default wdkConfigs;
 \ No newline at end of file
+diff --git a/src/wdk/pricing.ts b/src/wdk/pricing.ts
+index 94c1df7..b783c1f 100644
+--- a/src/wdk/pricing.ts
++++ b/src/wdk/pricing.ts
+@@ -18,7 +18,9 @@ const pricingClient = new CoingeckoPricingClient({
+   // BTC/ETH/USDT/XAUT/USAT are). It's the same underlying dollar-pegged
+   // asset as USDT, so price it the same way — CoinGecko's own coin id for
+   // Tether is 'tether' (confirmed directly against their API docs).
+-  coinIds: { USDT0: 'tether' },
++  // POL (native on Polygon, ex-MATIC) is not in that map either; CoinGecko's id is
++  // 'polygon-ecosystem-token'. Display only: the send amount never uses a price.
++  coinIds: { USDT0: 'tether', POL: 'polygon-ecosystem-token' },
+   ...(process.env.EXPO_PUBLIC_COINGECKO_API_KEY
+     ? { apiKey: process.env.EXPO_PUBLIC_COINGECKO_API_KEY }
+     : {}),
 diff --git a/src/wdk/useSend.ts b/src/wdk/useSend.ts
 index 170923a..4c1f79d 100644
 --- a/src/wdk/useSend.ts
 +++ b/src/wdk/useSend.ts
-@@ -1,2 +1,3 @@
+@@ -1,4 +1,5 @@
  import BigNumber from 'bignumber.js';
 +import type { UseAccountReturn } from '@tetherto/wdk-react-native-core';
  import { ASSET_MAP } from './assets';
+ 
+ /**
 @@ -115,26 +116,39 @@ export async function sendAsset(account: any, { assetId, to, amount }: SendParam
    }
  }

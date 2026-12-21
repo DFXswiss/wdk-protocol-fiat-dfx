@@ -505,8 +505,9 @@ compared case-insensitively and other addresses are compared exactly.
 The 100% coverage gate is measured from the combined unit and local integration suites,
 not from that script. `e2e/real-sell.mjs` and `e2e/real-buy.mjs` are real runs
 without a wallet user interface (hybrid). Both scan screenshots before keeping
-them. A hybrid sale using a Safe requires `--safe-index` and a sandbox entry
-for the derived Safe address in `--addresses-file`. See [TESTING.md](https://github.com/DFXswiss/wdk-protocol-fiat-dfx/blob/develop/TESTING.md).
+them. A hybrid sale requires a sandbox entry in `--addresses-file` for every
+address it uses: the EOA in every account mode, and the derived Safe, with
+`--safe-index`, for a sale using a Safe. See [TESTING.md](https://github.com/DFXswiss/wdk-protocol-fiat-dfx/blob/develop/TESTING.md).
 
 Pull requests into `develop` are the working line. `main` only accepts `develop`,
 through the release pull request. The jobs each pull request runs are listed in

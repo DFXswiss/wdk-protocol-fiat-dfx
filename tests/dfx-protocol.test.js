@@ -2269,6 +2269,71 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     })
   })
 
+  describe('input objects', () => {
+    const NOT_PLAIN = [['null', null], ['array', []], ['string', 'production'], ['number', 42], ['boolean', true], ['date', new Date(0)]]
+
+    test.each(NOT_PLAIN)('constructor rejects a %s config before any field access', (_, CONFIG) => {
+      failureSync(() => new DfxProtocol(new DummyAccount(), CONFIG), ValueError, 'config must be a plain object')
+      expectInteractions([])
+    })
+
+    test('constructor accepts a config without a prototype', async () => {
+      const config = Object.assign(Object.create(null), { fetch: fetchMock })
+      setup()
+      const protocol = new DfxProtocol(new DummyAccount(), config)
+      expect(await protocol.quoteBuy(OPTIONS)).toEqual(EXPECTED_QUOTE)
+      expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
+    })
+
+    test.each(['buy', 'sell', 'quoteBuy', 'quoteSell'].flatMap(METHOD_NAME =>
+      NOT_PLAIN.map(([LABEL, VALUE]) => [METHOD_NAME, LABEL, VALUE])
+    ))('%s rejects %s options before HTTP', async (METHOD_NAME, _, VALUE) => {
+      const { protocol } = setup({ network: 'ethereum' })
+      await failure(protocol[METHOD_NAME](VALUE), ValueError, 'options must be a plain object')
+      expectInteractions([])
+    })
+
+    test.each(['buy', 'sell', 'quoteBuy', 'quoteSell'].flatMap(METHOD_NAME =>
+      NOT_PLAIN.map(([LABEL, VALUE]) => [METHOD_NAME, LABEL, VALUE])
+    ))('%s rejects a %s trade config before HTTP', async (METHOD_NAME, _, VALUE) => {
+      const { protocol } = setup({ network: 'ethereum' })
+      await failure(protocol[METHOD_NAME]({ ...OPTIONS, config: VALUE }), ValueError, 'config must be a plain object')
+      expectInteractions([])
+    })
+
+    test('buy without an account still rejects invalid options first', async () => {
+      const { protocol } = setup({ network: 'ethereum' }, {}, new DummyReadOnlyAccount())
+      await failure(protocol.buy(null), ValueError, 'options must be a plain object')
+      expectInteractions([])
+    })
+
+    test.each(NOT_PLAIN)('getTransactionDetail rejects %s options before HTTP', async (_, VALUE) => {
+      const { protocol } = setup()
+      await failure(protocol.getTransactionDetail('123', VALUE), ValueError, 'options must be a plain object')
+      expectInteractions([])
+    })
+  })
+
+  describe('amount range', () => {
+    const ASSET = decimals => ({ 'GET /v1/asset': response([{ ...DUMMY_ASSETS[0], decimals }]) })
+    const SELL_ECHO = '{"isValid":true,"amount":1e-40,"estimatedAmount":100,"fees":{"total":0.9},"feesTarget":{"total":1.23}}'
+
+    test('accepts the smallest amount whose echo the response parser accepts (40 decimals)', async () => {
+      const { protocol } = setup({}, { ...ASSET(40), 'PUT /v1/sell/quote': response(SELL_ECHO) })
+      const quote = await protocol.quoteSell({ cryptoAsset: 'ETH', fiatCurrency: 'EUR', cryptoAmount: 1n })
+      expect(quote.cryptoAmount).toBe(1n)
+      expect(quote.fiatAmount).toBe(10000n)
+      expectInteractions([...CATALOG_REQUESTS,
+        httpRequest('/v1/sell/quote', 'PUT', `{"currency":{"name":"EUR"},"asset":{"id":1},"specialCode":"","amount":0.${'0'.repeat(39)}1}`)])
+    })
+
+    test.each([41, 64, 255])('rejects with ValueError before the quote request an amount the echo parser refuses (%s decimals)', async DECIMALS => {
+      const { protocol } = setup({}, { ...ASSET(DECIMALS), 'PUT /v1/sell/quote': response(SELL_ECHO) })
+      await failure(protocol.quoteSell({ cryptoAsset: 'ETH', fiatCurrency: 'EUR', cryptoAmount: 1n }), ValueError, 'amount exceeds the precision the DFX API accepts')
+      expectInteractions(CATALOG_REQUESTS)
+    })
+  })
+
   describe('local configuration', () => {
     test.each(['apiUrl', 'appUrl'].flatMap(field => [
       ['missing', field, undefined], ['non-string', field, 42], ['invalid URL', field, 'not a URL'],

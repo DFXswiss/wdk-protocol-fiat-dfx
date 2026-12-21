@@ -267,16 +267,16 @@ mkdir -m 700 "$derived"
 mkdir -p -m 700 "$ROOT/out"
 assert_private_directory "$ROOT/out"
 
-# Resolve and validate the same per-user lock path used by run-sale.mjs.
-simulator_lock="$(cd "$ROOT" && node --input-type=module -e '
-import { simulatorLockPath } from "../account-lock.mjs"
-process.stdout.write(simulatorLockPath())
-')"
-if ! mkdir -m 700 "$simulator_lock"; then
-  echo "could not take simulator lock $simulator_lock (a wallet UI run or another build may hold it)" >&2
+# The same simulator lock as run-sale.mjs: an owner record with this shell's PID and the start
+# time the operating system reports for it. A lock left by a stopped owner is recovered there.
+if ! simulator_token="$(node "$MODULE/e2e/account-lock.mjs" --simulator-lock acquire --owner-pid "$$" --script build.sh)"; then
+  echo "could not take the simulator lock (a wallet UI run or another build may hold it)" >&2
   exit 1
 fi
-trap 'rmdir "$simulator_lock"' EXIT
+release_simulator_lock() {
+  node "$MODULE/e2e/account-lock.mjs" --simulator-lock release --owner-pid "$$" --token "$simulator_token" || true
+}
+trap release_simulator_lock EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 

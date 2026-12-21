@@ -10,7 +10,7 @@
 // Without --send, only the preflight runs and the app is not driven.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomInt } from 'node:crypto'
-import { closeSync, constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, rmdirSync, unlinkSync } from 'node:fs'
+import { closeSync, constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from 'node:fs'
 import { open } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -24,8 +24,11 @@ import { Contract, Interface, JsonRpcProvider, ZeroAddress, getAddress, id, isAd
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../../src/constants.js'
 import { numberText, parseNumbers } from '../../src/json.js'
-import { acquireAccountLock, AccountLockError, simulatorLockPath, trackSend } from '../account-lock.mjs'
-import { assertEvidenceImage, isTransactionHash, operationStart, readDfxJson, readDfxText, shortenedTx, stopEvidenceScans } from '../dfx-live-io.mjs'
+import { acquireAccountLock, acquireSimulatorLock, AccountLockError, trackSend } from '../account-lock.mjs'
+import {
+  assertEvidenceImage, isAllowedAddress, isTransactionHash, operationStart, postJsonRpc, readAllowedAddresses,
+  readDfxJson, readDfxText, readPrivateBytes, shortenedTx, stopEvidenceScans
+} from '../dfx-live-io.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const flowDir = fileURLToPath(new URL('./flow', import.meta.url))
@@ -78,6 +81,21 @@ const ASSET_TABLE = {
     reviewAmount: '^0[.]0001 ETH$'
   }
 }
+// Production assets on Polygon. POL is native (DFX asset id 242, 18 decimals, no contract).
+const PRODUCTION_ASSETS = {
+  usdt: { symbol: 'USDT', decimals: 6, token: PRODUCTION_USDT, assetTestId: 'send-asset-usdt-polygon' },
+  pol: { symbol: 'POL', decimals: 18, token: null, assetTestId: 'send-asset-pol-polygon' }
+}
+const ENTRY_POINT_NONCE_ABI = ['function getNonce(address sender, uint192 key) view returns (uint256 nonce)']
+// Polygon PoS emits LogTransfer from this system contract for every native POL value transfer,
+// internal calls of a user operation included. Measured on the public receipt
+// 0xcd9696a9f8b5c2cc871790bc81d8c8cc2580476a03e590544e17f37bc5bae4e3 (block 99437324): a sponsored
+// EntryPoint v0.8 operation (paymaster 0x888888888888Ec68A58AB8094Cc1AD20Ba3D2402) sent POL from its
+// sender; BeforeExecution is log 137, one LogTransfer from the sender is log 138, the UserOperationEvent
+// is log 164, and the EntryPoint refund LogTransfer to the beneficiary is log 165, outside the range.
+// topics: [LogTransfer, token (0x…1010), from, to]; data starts with the amount.
+const POL_SYSTEM_ADDRESS = getAddress('0x0000000000000000000000000000000000001010')
+const LOG_TRANSFER_TOPIC = id('LogTransfer(address,address,address,uint256,uint256,uint256,uint256,uint256)')
 const TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef'
 // EIP-7708 system address. It emits the one Transfer log of a native ETH send.
 const NATIVE_TRANSFER_ADDRESS = getAddress('0xfffffffffffffffffffffffffffffffffffffffe')
@@ -228,9 +246,9 @@ const state = {
   clipboard: false,
   clipboardClearAttempted: false,
   clipboardPromise: null,
-  lockHeld: false,
-  lockDir: '',
+  simulatorLock: null,
   accountLock: null,
+  polWidgetCents: null,
   seedBytes: null,
   udid: '',
   provider: null,
@@ -438,8 +456,9 @@ function sha256File (path) {
 }
 
 function lookupAsset (name) {
+  if (name === 'pol') return { ...PRODUCTION_ASSETS.pol, baseUnits: null }
   const asset = ASSET_TABLE[name]
-  if (!asset) throw new UsageError('--asset must be usdt or eth')
+  if (!asset) throw new UsageError('--asset must be usdt, eth or pol')
   const scale = 10n ** BigInt(asset.decimals)
   const expected = asset.symbol === 'ETH' ? scale / 10000n : scale
   if (asset.baseUnits !== expected) throw new UsageError('asset table is inconsistent')
@@ -466,17 +485,17 @@ function displayAmount (text) {
 function selectedAsset () {
   const asset = lookupAsset(state.options.asset)
   if (!productionTarget()) return asset
+  const production = PRODUCTION_ASSETS[state.options.asset]
   const amountText = state.options.amount
   // A sale rehearsal learns the amount from the chain and has no --amount text.
   const reviewAmount = typeof amountText === 'string'
-    ? `^${displayAmount(amountText).replace(/\./g, '[.]')} USDT$`
+    ? `^${displayAmount(amountText).replace(/\./g, '[.]')} ${production.symbol}$`
     : ''
   return {
     ...asset,
+    ...production,
     baseUnits: state.options.amountBase,
-    token: PRODUCTION_USDT,
     sellEntry: 'sell-entry',
-    assetTestId: 'send-asset-usdt-polygon',
     amountText,
     reviewAmount
   }
@@ -490,17 +509,18 @@ function recordFields () {
   return SALE_RECORD_FIELDS
 }
 
-function parseSaleAmount (text) {
-  if (typeof text !== 'string' || !/^(?:0|[1-9]\d*)(?:\.\d{1,6})?$/.test(text)) {
-    throw new UsageError('--amount must be a USDT decimal with at most 6 decimal places')
+function parseSaleAmount (text, { symbol, decimals }) {
+  const message = `--amount must be a ${symbol} decimal with at most ${decimals} decimal places`
+  if (typeof text !== 'string' || !new RegExp(`^(?:0|[1-9]\\d*)(?:\\.\\d{1,${decimals}})?$`).test(text)) {
+    throw new UsageError(message)
   }
   let parsed
   try {
-    parsed = parseUnits(text, 6)
+    parsed = parseUnits(text, decimals)
   } catch {
-    throw new UsageError('--amount must be a USDT decimal with at most 6 decimal places')
+    throw new UsageError(message)
   }
-  if (parsed === 0n) throw new UsageError('--amount must be a USDT decimal with at most 6 decimal places')
+  if (parsed === 0n) throw new UsageError(message)
   return parsed
 }
 
@@ -523,9 +543,10 @@ function amountInUnits (value, decimals) {
   return parseUnits(text, decimals)
 }
 
-// Backend Util.roundReadable → roundByPrecision(amount, 5), ROUND_HALF_UP.
-function roundedSaleBase (base) {
-  let scale = 6
+// Backend Util.roundReadable → roundByPrecision(amount, 5), ROUND_HALF_UP, for every asset:
+// the base-unit amount is rounded to five significant digits, half up, at the asset's decimals.
+function roundedSaleBase (base, decimals = 6) {
+  let scale = decimals
   let coeff = base
   while (coeff > 0n && coeff % 10n === 0n) {
     coeff /= 10n
@@ -535,7 +556,7 @@ function roundedSaleBase (base) {
   if (digits.length <= 5) return base
   let kept = BigInt(digits.slice(0, 5))
   if (digits[5] >= '5') kept += 1n
-  const exponent = digits.length - 5 - scale + 6
+  const exponent = digits.length - 5 - scale + decimals
   return kept * (10n ** BigInt(exponent))
 }
 
@@ -557,7 +578,8 @@ function assertRehearseUsage (options) {
   if (options.fiatCents != null) throw new UsageError('--rehearse cannot be combined with --fiat-cents')
   if (options.follow != null) throw new UsageError('--rehearse cannot be combined with --follow')
   if (options.udid) throw new UsageError('--rehearse cannot be combined with --udid')
-  if (options.asset === 'eth') throw new UsageError('--asset eth is not valid with --rehearse')
+  if (options.asset !== 'usdt') throw new UsageError(`--asset ${options.asset} is not valid with --rehearse`)
+  if (options.addressesFile != null) throw new UsageError('--addresses-file is only valid for --target sandbox-sepolia')
   if (options.target !== 'production-polygon') throw new UsageError('--rehearse is only valid for --target production-polygon')
   if (options.buy) {
     if (options.rehearseUserOp != null) throw new UsageError('--rehearse-user-op cannot be combined with --buy')
@@ -593,7 +615,8 @@ function parseArgs (args) {
     ['--amount', 'amount'],
     ['--fiat-cents', 'fiatCents'],
     ['--rehearse-id', 'rehearseId'],
-    ['--rehearse-user-op', 'rehearseUserOp']
+    ['--rehearse-user-op', 'rehearseUserOp'],
+    ['--addresses-file', 'addressesFile']
   ])
   const seen = new Set()
   for (let i = 0; i < args.length; i++) {
@@ -619,9 +642,12 @@ function parseArgs (args) {
   if (options.target !== 'sandbox-sepolia' && options.target !== 'production-polygon') {
     throw new UsageError('--target must be sandbox-sepolia or production-polygon')
   }
+  if (options.asset === 'pol' && options.target !== 'production-polygon') {
+    throw new UsageError('--asset pol is only valid for --target production-polygon')
+  }
   if (options.buy) {
     if (options.target !== 'production-polygon') throw new UsageError('--buy is only valid for --target production-polygon')
-    if (options.asset !== 'usdt') throw new UsageError('--asset eth is not valid with --buy')
+    if (options.asset === 'eth') throw new UsageError('--asset eth is not valid with --buy')
     if (options.reject) throw new UsageError('--buy and --reject cannot be combined')
     if (options.amount != null) throw new UsageError('--buy and --amount cannot be combined')
     if (!options.rehearse) {
@@ -636,15 +662,18 @@ function parseArgs (args) {
     throw new UsageError('--fiat-cents requires --buy')
   }
   if (options.target === 'production-polygon') {
-    if (options.asset !== 'usdt') throw new UsageError('--asset eth is not valid for --target production-polygon')
-    if (options.reject) throw new UsageError('--reject is not valid for --target production-polygon')
+    if (options.asset === 'eth') throw new UsageError('--asset eth is not valid for --target production-polygon')
+    if (options.addressesFile != null) throw new UsageError('--addresses-file is only valid for --target sandbox-sepolia')
     if (!options.buy && !options.rehearse) {
-      if (options.amount == null) throw new UsageError('Required argument missing: --amount <USDT>')
-      options.amountBase = parseSaleAmount(options.amount)
+      const production = PRODUCTION_ASSETS[options.asset]
+      if (options.amount == null) throw new UsageError(`Required argument missing: --amount <${production.symbol}>`)
+      options.amountBase = parseSaleAmount(options.amount, production)
     }
     if (!seen.has('--rpc')) options.rpc = PRODUCTION_RPC
-  } else if (options.amount != null) {
-    throw new UsageError('--amount is only valid for --target production-polygon')
+  } else {
+    if (options.amount != null) throw new UsageError('--amount is only valid for --target production-polygon')
+    // Every address the Sepolia target uses, the wallet interface of --reject included, must be a listed sandbox test account.
+    if (options.addressesFile == null) throw new UsageError('Required argument missing: --addresses-file <path>')
   }
   if (options.confirm && options.reject) throw new UsageError('--confirm and --reject cannot be combined')
   if (options.send && options.confirm === options.reject) throw new UsageError('--send needs exactly one of --confirm or --reject')
@@ -705,32 +734,30 @@ function assertRecordPath (path, seedFile, screenshots) {
   }
 }
 
+// The shared reader opens without blocking and checks the type before reading, so a FIFO fails at once.
 async function readPrivateFile (path) {
-  let file
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) throw new Error()
-    state.seedBytes = await file.readFile()
-    const text = state.seedBytes.toString('utf8').trim()
-    if (!text) throw new Error()
-    return text
+    state.seedBytes = await readPrivateBytes(path, '--seed-file')
   } catch {
-    throw new NotRunError('not run: --seed-file must be a non-empty regular file owned by the current user with owner-only permissions (for example 0600), and must not be a symlink.')
-  } finally {
-    if (file) await file.close().catch(() => {})
+    throw new NotRunError('not run: --seed-file must be a non-empty regular file owned by the current user with mode 0600 or 0400, and must not be a symlink.')
+  }
+  return state.seedBytes.toString('utf8').trim()
+}
+
+function takeSimulatorLock () {
+  try {
+    state.simulatorLock = acquireSimulatorLock({ script: 'run-sale.mjs' })
+  } catch (error) {
+    if (error instanceof AccountLockError) throw new NotRunError(error.message)
+    throw new NotRunError(`not run: cannot take the simulator lock (${error?.code || 'failed'})`)
   }
 }
 
-function takeLock (dir) {
-  try {
-    mkdirSync(dir, { mode: 0o700 })
-  } catch (error) {
-    if (error.code === 'EEXIST') throw new NotRunError(`not run: simulator lock ${dir} is held`)
-    throw new NotRunError(`not run: cannot create lock (${error.code || 'failed'})`)
-  }
-  state.lockHeld = true
-  state.lockDir = dir
+function releaseSimulatorLock () {
+  const lock = state.simulatorLock
+  if (!lock) return
+  state.simulatorLock = null
+  lock.release()
 }
 
 function isLagging (error) {
@@ -976,18 +1003,8 @@ function readPolygonBundler () {
 async function assertPolygonBundlerAnswers () {
   let body
   try {
-    const response = await fetch(state.bundlerUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'eth_supportedEntryPoints', params: [] }),
-      redirect: 'error',
-      signal: AbortSignal.timeout(30_000)
-    })
-    if (!response.ok) {
-      await response.body.cancel()
-      throw new Error('status')
-    }
-    body = await response.json()
+    // 30-second deadline, body included, and at most 8 MiB of response.
+    body = await postJsonRpc(state.bundlerUrl, { jsonrpc: '2.0', id: 1, method: 'eth_supportedEntryPoints', params: [] }, { timeout: 30_000 })
   } catch {
     throw new NotRunError('not run: Polygon bundler does not answer')
   }
@@ -1033,16 +1050,22 @@ function productionWdk (seed, rpc) {
     .registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon' })
 }
 
-async function productionQuoteAndIban (seed, rpc, amountBase) {
+async function productionQuoteAndIban (seed, rpc, amountBase, asset) {
   const wdk = productionWdk(seed, rpc)
   state.wdk = wdk
   try {
     const account = await wdk.getAccount('polygon', 0)
     const fiat = account.getFiatProtocol('dfx')
     try {
-      const quote = await fiat.quoteSell({ cryptoAsset: 'USDT', fiatCurrency: 'EUR', cryptoAmount: amountBase })
+      const quote = await fiat.quoteSell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount: amountBase })
       if (quote.cryptoAmount !== amountBase || typeof quote.fiatAmount !== 'bigint' || quote.fiatAmount <= 0n) {
         throw new NotRunError('not run: sell quote did not match the amount or had no positive payout')
+      }
+      // The wallet's POL sale screen opens the widget with the quoted EUR cents: a POL amount in wei
+      // is not a safe integer for the worklet bridge. The wallet still sends the exact POL amount.
+      if (asset.token === null) {
+        if (quote.fiatAmount > BigInt(Number.MAX_SAFE_INTEGER)) throw new NotRunError('not run: sell quote payout is not a safe integer of cents')
+        state.polWidgetCents = Number(quote.fiatAmount)
       }
     } catch (error) {
       if (error instanceof NotRunError) throw error
@@ -1050,7 +1073,7 @@ async function productionQuoteAndIban (seed, rpc, amountBase) {
     }
     let sellUrl
     try {
-      ;({ sellUrl } = await fiat.sell({ cryptoAsset: 'USDT', fiatCurrency: 'EUR', cryptoAmount: amountBase }))
+      ;({ sellUrl } = await fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount: amountBase }))
     } catch {
       throw new NotRunError('not run: production sign-in failed')
     }
@@ -1074,16 +1097,17 @@ async function productionQuoteAndIban (seed, rpc, amountBase) {
 
 // quoteBuy's cryptoAmount is the estimated USDT in base units. A valid quote does not
 // report the provider minimum; AmountTooLow puts that limit on the thrown error.
-function usdtDecimal (base) {
-  const whole = base / 1000000n
-  const frac = (base % 1000000n).toString().padStart(6, '0').replace(/0+$/, '')
+function assetDecimal (base, decimals) {
+  const scale = 10n ** BigInt(decimals)
+  const whole = base / scale
+  const frac = (base % scale).toString().padStart(decimals, '0').replace(/0+$/, '')
   return frac === '' ? whole.toString() : `${whole}.${frac}`
 }
 
-function purchaseQuoteRecord (quote) {
+function purchaseQuoteRecord (quote, asset) {
   return {
-    estimatedUsdt: usdtDecimal(quote.cryptoAmount),
-    estimatedUsdtBase: quote.cryptoAmount.toString(),
+    estimatedCrypto: assetDecimal(quote.cryptoAmount, asset.decimals),
+    estimatedCryptoBase: quote.cryptoAmount.toString(),
     fiatAmount: quote.fiatAmount.toString(),
     fee: quote.fee.toString(),
     rate: quote.rate
@@ -1098,7 +1122,7 @@ function buyQuoteAccepts (quote, fiatAmount) {
     typeof quote.rate === 'string' && quote.rate !== ''
 }
 
-async function purchaseQuoteAndBaseline (seed, rpc, fiatCents) {
+async function purchaseQuoteAndBaseline (seed, rpc, fiatCents, asset) {
   const wdk = productionWdk(seed, rpc)
   try {
     const account = await wdk.getAccount('polygon', 0)
@@ -1107,7 +1131,7 @@ async function purchaseQuoteAndBaseline (seed, rpc, fiatCents) {
     let buyUrl
     try {
       ;({ buyUrl } = await fiat.buy({
-        cryptoAsset: 'USDT',
+        cryptoAsset: asset.symbol,
         fiatCurrency: 'EUR',
         fiatAmount,
         config: { network: 'polygon' }
@@ -1128,7 +1152,7 @@ async function purchaseQuoteAndBaseline (seed, rpc, fiatCents) {
     let quote
     try {
       quote = await fiat.quoteBuy({
-        cryptoAsset: 'USDT',
+        cryptoAsset: asset.symbol,
         fiatCurrency: 'EUR',
         fiatAmount,
         config: { network: 'polygon' }
@@ -1143,7 +1167,7 @@ async function purchaseQuoteAndBaseline (seed, rpc, fiatCents) {
     for (const row of rows) {
       if (row && row.type === 'Buy' && row.id != null) buyBaseline.add(String(row.id))
     }
-    return { iban, quote: purchaseQuoteRecord(quote), buyBaseline }
+    return { iban, quote: purchaseQuoteRecord(quote, asset), buyBaseline }
   } finally {
     await wdk.dispose?.()
   }
@@ -1285,6 +1309,16 @@ async function preflight (options) {
   } catch {
     throw new NotRunError('not run: account could not be derived')
   }
+  if (!productionTarget(options)) {
+    // The Sepolia target signs in to the sandbox later with this one address, for a sale and for --reject.
+    let allowed
+    try {
+      allowed = await readAllowedAddresses(options.addressesFile, 'sandbox')
+    } catch (error) {
+      throw new UsageError(error.message)
+    }
+    if (!isAllowedAddress(allowed, account)) throw new NotRunError('not run: wallet account is not listed for sandbox in --addresses-file')
+  }
   state.accountLock = await acquireAccountLock({ chainId: network.chainId, account, script: 'run-sale.mjs' })
   const usdt = new Contract(productionTarget(options) ? PRODUCTION_USDT : USDT, ERC20_ABI, provider)
   let usdtBalance
@@ -1297,9 +1331,10 @@ async function preflight (options) {
   }
   const asset = lookupAsset(options.asset)
   if (productionTarget(options)) {
+    const production = PRODUCTION_ASSETS[options.asset]
     if (options.buy) {
       readPolygonBundler()
-      const purchase = await purchaseQuoteAndBaseline(seed, options.rpc, options.fiatCents)
+      const purchase = await purchaseQuoteAndBaseline(seed, options.rpc, options.fiatCents, production)
       rememberIban(purchase.iban)
       state.saleIban = purchase.iban
       return {
@@ -1307,8 +1342,10 @@ async function preflight (options) {
         polBalance: ethBalance, usdtBalance, activeIban: purchase.iban, quote: purchase.quote, buyBaseline: purchase.buyBaseline
       }
     }
-    if (usdtBalance < options.amountBase) throw new NotRunError('not run: account has less USDT than --amount')
-    const activeIban = await productionQuoteAndIban(seed, options.rpc, options.amountBase)
+    // The sale and its rejection need the same balance; the paymaster pays the gas, so POL needs no reserve.
+    const held = production.token === null ? ethBalance : usdtBalance
+    if (held < options.amountBase) throw new NotRunError(`not run: account has less ${production.symbol} than --amount`)
+    const activeIban = await productionQuoteAndIban(seed, options.rpc, options.amountBase, production)
     rememberIban(activeIban)
     state.saleIban = activeIban
     const bundlerHost = readPolygonBundler()
@@ -1605,15 +1642,9 @@ async function rpcResult (url, method, hash, deadline, maxTimeout) {
   }
   const remaining = deadline - Date.now()
   if (remaining <= 0) throw new Error('receipt deadline reached')
-  const response = await fetch(endpoint, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method, params: [hash] }),
-    redirect: 'error',
-    signal: AbortSignal.timeout(Math.min(remaining, maxTimeout))
-  })
-  if (!response.ok) throw new Error('receipt request failed')
-  const body = await response.json()
+  // The deadline covers the body, which is read as a stream of at most 8 MiB.
+  const body = await postJsonRpc(endpoint.toString(), { jsonrpc: '2.0', id: 1, method, params: [hash] },
+    { timeout: Math.min(remaining, maxTimeout), headers })
   if (Date.now() >= deadline) throw new Error('receipt deadline reached')
   if (!body || body.error || !Object.hasOwn(body, 'result')) {
     throw new Error('RPC returned no receipt result', { cause: body?.error })
@@ -1859,17 +1890,7 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   if (typeof actualGasCost !== 'bigint' || typeof actualGasUsed !== 'bigint') {
     throw new CheckError('userop-event', 'gas figures are not quantities')
   }
-  const transfers = logs.filter(log => {
-    try {
-      if (getAddress(log.address) !== PRODUCTION_USDT || String(log.topics?.[0] ?? '').toLowerCase() !== TRANSFER_TOPIC) return false
-      const from = addressFromTopic(log.topics?.[1], 'transfer')
-      const to = addressFromTopic(log.topics?.[2], 'transfer')
-      return from === prelude.account && to === depositAddress && quantity(log.data, 'transfer') === amount
-    } catch {
-      return false
-    }
-  })
-  if (transfers.length !== 1) throw new CheckError('transfer', `found ${transfers.length} USDT Transfer logs from the account to the deposit address`)
+  assertOperationMovements(logs, prelude.account, depositAddress, amount, selectedAsset().symbol)
   const block = Number(quantity(raw.blockNumber, 'receipt'))
   if (!Number.isSafeInteger(block) || block < 1) throw new CheckError('receipt', 'block number is not usable')
   let paymasterCode
@@ -1883,20 +1904,24 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   }
   if (typeof paymasterCode !== 'string') throw new CheckError('userop-event', 'paymaster code read failed')
   if (paymasterCode === '0x') throw new CheckError('userop-event', 'paymaster has no code')
+  const pol = selectedAsset().token === null
   const accountUsdtBefore = await tokenBalanceAt(prelude, prelude.account, block - 1, 'balance-account-usdt')
   const accountUsdtAfter = await tokenBalanceAt(prelude, prelude.account, block, 'balance-account-usdt')
-  if (accountUsdtBefore - accountUsdtAfter !== amount) {
-    throw new CheckError('balance-account-usdt', 'account USDT balance did not fall by the sale amount')
-  }
-  const depositUsdtBefore = await tokenBalanceAt(prelude, depositAddress, block - 1, 'balance-deposit-usdt')
-  const depositUsdtAfter = await tokenBalanceAt(prelude, depositAddress, block, 'balance-deposit-usdt')
-  if (depositUsdtAfter - depositUsdtBefore !== amount) {
-    throw new CheckError('balance-deposit-usdt', 'deposit USDT balance did not rise by the sale amount')
-  }
   const accountPolBefore = await etherBalanceAt(prelude, prelude.account, block - 1, 'balance-account-pol')
   const accountPolAfter = await etherBalanceAt(prelude, prelude.account, block, 'balance-account-pol')
-  if (accountPolBefore !== accountPolAfter) {
-    throw new CheckError('balance-account-pol', 'account POL balance changed')
+  // The paymaster pays the gas: the sold asset falls by exactly the amount, the other asset does not move.
+  if (accountUsdtBefore - accountUsdtAfter !== (pol ? 0n : amount)) {
+    throw new CheckError('balance-account-usdt', pol ? 'account USDT balance changed' : 'account USDT balance did not fall by the sale amount')
+  }
+  if (accountPolBefore - accountPolAfter !== (pol ? amount : 0n)) {
+    throw new CheckError('balance-account-pol', pol ? 'account POL balance did not fall by exactly the sale amount; the wallet paid gas or something else moved it' : 'account POL balance changed')
+  }
+  const depositRead = pol ? etherBalanceAt : tokenBalanceAt
+  const depositCheck = pol ? 'balance-deposit-pol' : 'balance-deposit-usdt'
+  const depositBefore = await depositRead(prelude, depositAddress, block - 1, depositCheck)
+  const depositAfter = await depositRead(prelude, depositAddress, block, depositCheck)
+  if (depositAfter - depositBefore !== amount) {
+    throw new CheckError(depositCheck, `deposit ${pol ? 'POL' : 'USDT'} balance did not rise by exactly the sale amount between block-1 and the receipt block; something else moved it in that block or the transfer is missing`)
   }
   state.evidence.block = block
   state.evidence.paymaster = paymaster
@@ -1906,8 +1931,40 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   state.evidence.balances = [
     { address: prelude.account, asset: 'USDT', before: accountUsdtBefore.toString(), after: accountUsdtAfter.toString() },
     { address: prelude.account, asset: 'POL', before: accountPolBefore.toString(), after: accountPolAfter.toString() },
-    { address: depositAddress, asset: 'USDT', before: depositUsdtBefore.toString(), after: depositUsdtAfter.toString() }
+    { address: depositAddress, asset: pol ? 'POL' : 'USDT', before: depositBefore.toString(), after: depositAfter.toString() }
   ]
+}
+
+function logAddress (log) {
+  try {
+    return getAddress(log.address)
+  } catch {
+    return null
+  }
+}
+
+// Every movement of the account's USDT and POL inside the user operation's log range: exactly the one
+// expected outgoing transfer of the sold asset to the deposit address, and nothing else from or to the
+// account. A USDT movement is an ERC-20 Transfer log of the USDT contract; a POL movement is Polygon's
+// LogTransfer system log (see POL_SYSTEM_ADDRESS).
+function assertOperationMovements (logs, account, depositAddress, amount, symbol) {
+  const movements = []
+  for (const log of logs) {
+    const address = logAddress(log)
+    const topic0 = String(log?.topics?.[0] ?? '').toLowerCase()
+    if (address === PRODUCTION_USDT && topic0 === TRANSFER_TOPIC) {
+      movements.push({ asset: 'USDT', from: addressFromTopic(log.topics?.[1], 'transfer'), to: addressFromTopic(log.topics?.[2], 'transfer'), value: quantity(log.data, 'transfer') })
+    } else if (address === POL_SYSTEM_ADDRESS && topic0 === LOG_TRANSFER_TOPIC) {
+      if (typeof log.data !== 'string' || !/^0x[0-9a-fA-F]{64,}$/.test(log.data)) throw new CheckError('transfer', 'LogTransfer data is not an amount')
+      movements.push({ asset: 'POL', from: addressFromTopic(log.topics?.[2], 'transfer'), to: addressFromTopic(log.topics?.[3], 'transfer'), value: BigInt(log.data.slice(0, 66)) })
+    }
+  }
+  // A zero-value log moves no balance and is not counted.
+  const touching = movements.filter(item => item.value !== 0n && (item.from === account || item.to === account))
+  const expected = touching.filter(item => item.asset === symbol && item.from === account && item.to === depositAddress && item.value === amount)
+  if (expected.length !== 1 || touching.length !== 1) {
+    throw new CheckError('transfer', `found ${touching.length} USDT or POL movements of the account in the user operation, ${expected.length} of them the expected ${symbol} transfer to the deposit address`)
+  }
 }
 
 async function readTransaction (hash) {
@@ -2054,7 +2111,7 @@ function assertSaleShape (row) {
   if (row.inputAsset !== asset.symbol) throw new CheckError('backend-shape', `asset is not ${asset.symbol}`)
   const chainName = productionTarget() ? 'Polygon' : 'Sepolia'
   if (row.inputBlockchain !== chainName) throw new CheckError('backend-shape', `blockchain is not ${chainName}`)
-  const expected = productionTarget() ? roundedSaleBase(state.options.amountBase) : asset.baseUnits
+  const expected = productionTarget() ? roundedSaleBase(state.options.amountBase, asset.decimals) : asset.baseUnits
   if (amountInUnits(row.inputAmount, asset.decimals) !== expected) {
     throw new CheckError('backend-shape', 'inputAmount is not the sale amount')
   }
@@ -2064,6 +2121,9 @@ function assertSaleShape (row) {
   if (row.reason != null) plain(row.reason, 'backend-shape')
   if (row.outputAmount != null) plain(row.outputAmount, 'backend-shape')
   if (row.outputAsset != null) plain(row.outputAsset, 'backend-shape')
+  if (row.outputDate != null && (typeof row.outputDate !== 'string' || !Number.isFinite(Date.parse(row.outputDate)))) {
+    throw new CheckError('backend-shape', 'outputDate is not a date')
+  }
 }
 
 function backendView (row) {
@@ -2076,8 +2136,15 @@ function backendView (row) {
     inputAmount: row.inputAmount,
     outputAmount: row.outputAmount == null ? null : plain(row.outputAmount, 'backend-shape'),
     outputAsset: row.outputAsset == null ? null : plain(row.outputAsset, 'backend-shape'),
+    outputDate: row.outputDate == null ? null : row.outputDate,
     detection: 'self'
   }
+}
+
+// Production books a sale to Completed (measured 2026-12-16: sale 355414 reached Completed seven
+// minutes after its transaction). Sepolia stops at PayoutInProgress.
+function bookedStates () {
+  return productionTarget() ? ['Completed'] : ['PayoutInProgress', 'Completed']
 }
 
 async function sessionFor (seed, rpc) {
@@ -2198,10 +2265,8 @@ function inspectSaleRows (rows, hash) {
   const row = hits[0]
   assertSaleShape(row)
   state.evidence.backend = backendView(row)
-  if (row.state === 'PayoutInProgress' || row.state === 'Completed') {
-    assertBookedPayout(row)
-    return { row, booked: true }
-  }
+  if (row.state === 'PayoutInProgress' || row.state === 'Completed') assertBookedPayout(row)
+  if (bookedStates().includes(row.state)) return { row, booked: true }
   if (FAILED_STATES.has(row.state)) {
     throw new CheckError('backend-state', `state ${row.state}; reason ${row.reason ?? 'none'}`)
   }
@@ -2217,6 +2282,9 @@ async function followBackend (session, hash, deadline) {
     if (Date.now() + 20_000 > deadline) {
       const reason = last?.reason ?? 'none'
       const current = last?.state ?? 'none'
+      if (productionTarget() && current === 'PayoutInProgress') {
+        throw new CheckError('booking-incomplete', 'the sale was sent and DFX booked it to PayoutInProgress, but it did not reach Completed within --follow')
+      }
       throw new CheckError('backend-deadline', `last state ${current}; reason ${reason}`)
     }
     await delay(20_000)
@@ -2682,15 +2750,63 @@ async function rejectShotSet (expectedShots) {
   state.evidence.screenshots = expectedShots.map(name => byName.get(name))
 }
 
+// EntryPoint nonce of the account for key 0, the sequence the starter's user operations use.
+async function entryPointNonce (prelude, blockNumber) {
+  const entryPoint = new Contract(ENTRY_POINT, ENTRY_POINT_NONCE_ABI, prelude.provider)
+  try {
+    return BigInt(await readAtBlock(blockNumber, () => entryPoint.getNonce(prelude.account, 0, { blockTag: blockNumber })))
+  } catch (error) {
+    send.noteError(error)
+    if (error instanceof CheckError) throw error
+    throw new CheckError('nonce', 'EntryPoint nonce read failed')
+  }
+}
+
+// Production: account USDT and POL, and the deposit address's balance of the sold asset.
+async function productionRejectBalances (prelude, depositAddress, blockNumber) {
+  const accountUsdt = await tokenBalanceAt(prelude, prelude.account, blockNumber, 'balance-account-usdt')
+  const accountPol = await etherBalanceAt(prelude, prelude.account, blockNumber, 'balance-account-pol')
+  const depositAsset = selectedAsset().token === null
+    ? await etherBalanceAt(prelude, depositAddress, blockNumber, 'balance-deposit-asset')
+    : await tokenBalanceAt(prelude, depositAddress, blockNumber, 'balance-deposit-asset')
+  return { accountUsdt, accountPol, depositAsset }
+}
+
+function productionRejectRows (account, depositAddress, before, after) {
+  return [
+    { address: account, asset: 'USDT', before: before.accountUsdt.toString(), after: after.accountUsdt.toString() },
+    { address: account, asset: 'POL', before: before.accountPol.toString(), after: after.accountPol.toString() },
+    { address: depositAddress, asset: selectedAsset().symbol, before: before.depositAsset.toString(), after: after.depositAsset.toString() }
+  ]
+}
+
+function sameProductionBalances (before, after) {
+  if (after.accountUsdt !== before.accountUsdt) throw new CheckError('balance-account-usdt', 'account USDT balance changed')
+  if (after.accountPol !== before.accountPol) throw new CheckError('balance-account-pol', 'account POL balance changed')
+  if (after.depositAsset !== before.depositAsset) throw new CheckError('balance-deposit-asset', 'deposit asset balance changed')
+}
+
+function rejectFlowShots () {
+  // Production flow 1 takes no screenshot: the widget can already show the payout account.
+  return productionTarget() ? ['send-review.png', 'send-rejected.png'] : REJECT_FLOW_SHOTS
+}
+
 async function rejectTransfer (prelude, depositAddress, depositRaw) {
   const options = state.options
   const asset = selectedAsset()
+  const production = productionTarget()
   const baseline = await readTransactions(state.session)
   const baselineIds = transactionIds(baseline)
   const fromBlock = await headBlock(prelude.provider)
   const nonceBefore = await confirmedNonce(prelude.provider, prelude.account, fromBlock)
-  const before = await rejectBalances(prelude, depositAddress, fromBlock)
+  const entryNonceBefore = production ? await entryPointNonce(prelude, fromBlock) : undefined
+  const before = production
+    ? await productionRejectBalances(prelude, depositAddress, fromBlock)
+    : await rejectBalances(prelude, depositAddress, fromBlock)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
+  // The rejection drives the same review screen as a send. From here the attempt counts as possibly
+  // sent, like the send path: the account lock is kept unless the checks below prove that nothing left.
+  send.begin()
   const flow2 = await runFlow(join(flowDir, 'sell-2-reject.yaml'), sendFlowEnv(depositRaw))
   const { confirmations } = flow2
   state.evidence.walletConfirmations = confirmations
@@ -2702,16 +2818,25 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   const toBlock = await headBlock(prelude.provider)
   const nonceAfter = await confirmedNonce(prelude.provider, prelude.account, toBlock)
   const noncePending = await pendingNonce(prelude.provider, prelude.account)
+  const entryNonceAfter = production ? await entryPointNonce(prelude, toBlock) : undefined
   state.evidence.observation = { fromBlock, toBlock, minutes: options.follow }
   state.evidence.nonce = {
     before: nonceBefore.toString(),
     after: nonceAfter.toString(),
-    pendingAfter: noncePending.toString()
+    pendingAfter: noncePending.toString(),
+    ...(production ? { entryPointBefore: entryNonceBefore.toString(), entryPointAfter: entryNonceAfter.toString() } : {})
   }
   if (nonceAfter !== nonceBefore || noncePending !== nonceAfter) throw new CheckError('nonce', 'nonce changed')
-  const after = await rejectBalances(prelude, depositAddress, toBlock)
-  state.evidence.balances = balanceRows(prelude.account, depositAddress, before, after)
-  sameBalances(before, after)
+  if (production && entryNonceAfter !== entryNonceBefore) throw new CheckError('nonce', 'EntryPoint nonce changed')
+  if (production) {
+    const after = await productionRejectBalances(prelude, depositAddress, toBlock)
+    state.evidence.balances = productionRejectRows(prelude.account, depositAddress, before, after)
+    sameProductionBalances(before, after)
+  } else {
+    const after = await rejectBalances(prelude, depositAddress, toBlock)
+    state.evidence.balances = balanceRows(prelude.account, depositAddress, before, after)
+    sameBalances(before, after)
+  }
   const rows = await readTransactions(state.session)
   const fresh = rows.filter(row => {
     if (!row || typeof row !== 'object') return false
@@ -2721,8 +2846,10 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   })
   state.evidence.backend = { newSaleRows: fresh.length, baselineRows: baseline.length }
   if (fresh.length !== 0) throw new CheckError('backend-no-sale', `found ${fresh.length} new ${asset.symbol} sales`)
+  // Nonces, balances and the backend list show that nothing was sent: the account lock may be released.
+  send.settleRejected()
   await assertClosed(prelude)
-  await rejectShotSet(REJECT_FLOW_SHOTS)
+  await rejectShotSet(rejectFlowShots())
 }
 
 function eurText (cents) {
@@ -2846,11 +2973,12 @@ function assertPurchaseShape (row, fiatCents) {
   if (row.inputAsset !== 'EUR') throw new CheckError('backend-shape', 'inputAsset is not EUR')
   const cents = amountCents(row.inputAmount)
   if (cents == null || cents !== fiatCents) throw new CheckError('backend-shape', 'inputAmount is not the fiat amount')
-  if (row.outputAsset !== 'USDT') throw new CheckError('backend-shape', 'outputAsset is not USDT')
+  const asset = selectedAsset()
+  if (row.outputAsset !== asset.symbol) throw new CheckError('backend-shape', `outputAsset is not ${asset.symbol}`)
   if (row.outputBlockchain !== 'Polygon') throw new CheckError('backend-shape', 'outputBlockchain is not Polygon')
-  const output = amountInUnits(row.outputAmount, 6)
+  const output = amountInUnits(row.outputAmount, asset.decimals)
   if (output === null || output <= 0n) {
-    throw new CheckError('backend-shape', 'outputAmount is not a positive USDT amount with at most six decimal places')
+    throw new CheckError('backend-shape', `outputAmount is not a positive ${asset.symbol} amount with at most ${asset.decimals} decimal places`)
   }
 }
 
@@ -2884,23 +3012,32 @@ async function checkPurchaseChain (prelude, row) {
   }
   const status = quantity(raw.status, 'chain')
   if (status !== 1n) throw new CheckError('chain', `status is ${status}`)
+  const asset = selectedAsset()
+  const pol = asset.token === null
+  // USDT arrives as one ERC-20 Transfer; POL as one Polygon LogTransfer system log (see POL_SYSTEM_ADDRESS).
   const logs = Array.isArray(raw.logs) ? raw.logs.filter(log => {
     try {
-      if (getAddress(log.address) !== PRODUCTION_USDT) return false
-      if (String(log.topics?.[0] ?? '').toLowerCase() !== TRANSFER_TOPIC) return false
-      return addressFromTopic(log.topics?.[2], 'chain') === prelude.account
+      const address = logAddress(log)
+      const topic0 = String(log.topics?.[0] ?? '').toLowerCase()
+      if (pol) return address === POL_SYSTEM_ADDRESS && topic0 === LOG_TRANSFER_TOPIC && addressFromTopic(log.topics?.[3], 'chain') === prelude.account
+      return address === PRODUCTION_USDT && topic0 === TRANSFER_TOPIC && addressFromTopic(log.topics?.[2], 'chain') === prelude.account
     } catch (error) {
       if (error instanceof CheckError) throw error
       return false
     }
   }) : []
-  if (logs.length !== 1) throw new CheckError('chain', `found ${logs.length} USDT Transfer logs to the wallet`)
+  const label = pol ? 'POL LogTransfer' : 'USDT Transfer'
+  if (logs.length !== 1) throw new CheckError('chain', `found ${logs.length} ${label} logs to the wallet`)
   const transfer = logs[0]
-  const payoutFrom = addressFromTopic(transfer.topics?.[1], 'chain')
-  const value = quantity(transfer.data, 'chain')
-  const expected = amountInUnits(row.outputAmount, 6)
-  if (expected == null || roundedSaleBase(value) !== expected) {
-    throw new CheckError('chain', 'USDT Transfer value does not match outputAmount')
+  const payoutFrom = addressFromTopic(transfer.topics?.[pol ? 2 : 1], 'chain')
+  if (payoutFrom === prelude.account) throw new CheckError('chain', `${label} sender is the wallet`)
+  if (pol && (typeof transfer.data !== 'string' || !/^0x[0-9a-fA-F]{64,}$/.test(transfer.data))) throw new CheckError('chain', 'LogTransfer data is not an amount')
+  const value = pol ? BigInt(transfer.data.slice(0, 66)) : quantity(transfer.data, 'chain')
+  if (value <= 0n) throw new CheckError('chain', `${label} value is not positive`)
+  // Same rounding rule for both assets: DFX reports outputAmount rounded to five significant digits, half up.
+  const expected = amountInUnits(row.outputAmount, asset.decimals)
+  if (expected == null || roundedSaleBase(value, asset.decimals) !== expected) {
+    throw new CheckError('chain', `${label} value does not match outputAmount`)
   }
   const block = Number(quantity(raw.blockNumber, 'chain'))
   if (!Number.isSafeInteger(block) || block < 1) throw new CheckError('chain', 'block number is not usable')
@@ -2960,13 +3097,18 @@ async function checkPurchaseBalance (prelude, block, value, baselineUsdt, baseli
     if (error instanceof CheckError && error.failedCheck === 'balance') throw error
     throw new CheckError('balance', 'balance read failed')
   }
+  // The bought asset rises by exactly the payout between the block before and the receipt block;
+  // the other asset does not move. A POL purchase gets no gas from DFX: the payout is the only change.
+  const pol = selectedAsset().token === null
+  const usdtValue = pol ? undefined : value
+  const polValue = pol ? value : undefined
   assertPurchaseBalanceDelta([
     { before: baselineUsdt, after: archived.usdtBefore, message: 'USDT balance before the payout is not the preflight baseline' },
-    { before: baselineUsdt, after: archived.usdtAfter, value, message: 'USDT balance at the receipt block is not the baseline plus the payout' },
-    { before: baselineUsdt, after: usdtLatest, value, message: 'USDT balance is not the baseline plus the payout' },
+    { before: baselineUsdt, after: archived.usdtAfter, value: usdtValue, message: pol ? 'USDT balance changed' : 'USDT balance at the receipt block is not the baseline plus the payout' },
+    { before: baselineUsdt, after: usdtLatest, value: usdtValue, message: pol ? 'USDT balance changed' : 'USDT balance is not the baseline plus the payout' },
     { before: baselinePol, after: archived.polBefore, message: 'POL balance before the payout is not the preflight baseline' },
-    { before: baselinePol, after: archived.polAfter, message: 'POL balance at the receipt block is not the preflight baseline' },
-    { before: baselinePol, after: polLatest, message: 'POL balance changed' }
+    { before: baselinePol, after: archived.polAfter, value: polValue, message: pol ? 'POL balance at the receipt block is not the baseline plus the payout' : 'POL balance at the receipt block is not the preflight baseline' },
+    { before: baselinePol, after: polLatest, value: polValue, message: pol ? 'POL balance is not the baseline plus the payout' : 'POL balance changed' }
   ])
   state.evidence.baselineSource = PURCHASE_BASELINE_SOURCE
   state.evidence.balances = [
@@ -2976,7 +3118,7 @@ async function checkPurchaseBalance (prelude, block, value, baselineUsdt, baseli
 }
 
 function purchaseDetailIsCompleted (detail) {
-  return detail?.cryptoAsset === 'USDT' && detail?.fiatCurrency === 'EUR' && detail?.status === 'completed'
+  return detail?.cryptoAsset === selectedAsset().symbol && detail?.fiatCurrency === 'EUR' && detail?.status === 'completed'
 }
 
 function purchaseDetailView (detail) {
@@ -3056,6 +3198,7 @@ async function buyAndCheck (prelude) {
   state.flow1Started = true
   const flow = await runFlow(join(flowDir, 'buy-1-widget.yaml'), {
     BUY_CENTS: String(options.fiatCents),
+    BUY_ASSET: selectedAsset().symbol,
     BUY_EXT: externalId,
     BUY_AMOUNT: eurText(options.fiatCents).replace(/(?:\.00|(?<=\.\d)0)$/, '').replace('.', '[.]')
   })
@@ -3209,6 +3352,15 @@ async function rehearsePurchase (prelude) {
   assertCapturedShots([], explorerShotName(chain.hash), bookingShotName(row.uid, session))
 }
 
+// USDT opens the sale screen with the amount in base units. POL opens it with the quoted EUR cents,
+// because a POL amount in wei is not a safe integer for the worklet bridge; flow 2 sends the exact POL amount.
+function productionSellQuery () {
+  const asset = selectedAsset()
+  if (asset.token !== null) return `asset=${asset.symbol}&amount=${state.options.amountBase}`
+  if (!Number.isSafeInteger(state.polWidgetCents) || state.polWidgetCents <= 0) throw new CheckError('sell-quote', 'nothing sent: no EUR amount for the POL sale screen')
+  return `asset=POL&fiat=${state.polWidgetCents}`
+}
+
 async function sendAndCheck (prelude) {
   const options = state.options
   const production = productionTarget()
@@ -3221,7 +3373,7 @@ async function sendAndCheck (prelude) {
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   state.flow1Started = true
   const flow1Env = production
-    ? { SELL_ENTRY: 'sell-entry', SELL_AMOUNT: String(options.amountBase) }
+    ? { SELL_ENTRY: 'sell-entry', SELL_QUERY: productionSellQuery() }
     : { IBAN: iban, IBAN_PATTERN: `.*${[...iban].join(' ?')}.*`, SELL_ENTRY: selectedAsset().sellEntry }
   const flow1Secrets = production ? { IBAN_PATTERN: `.*${[...iban].join(' ?')}.*` } : undefined
   const flow1 = await runFlow(join(flowDir, production ? 'sell-1-widget-saved-iban.yaml' : 'sell-1-widget.yaml'), flow1Env, flow1Secrets)
@@ -3303,6 +3455,13 @@ function assertRejectedPass (body) {
   if (!body.nonce || body.nonce.before !== body.nonce.after || body.nonce.pendingAfter !== body.nonce.after) {
     throw new CheckError('nonce', 'nonce changed')
   }
+  if (productionTarget() && (typeof body.nonce.entryPointBefore !== 'string' || body.nonce.entryPointBefore !== body.nonce.entryPointAfter)) {
+    throw new CheckError('nonce', 'EntryPoint nonce changed or was not read')
+  }
+  const balanceCount = !productionTarget() && asset.symbol === 'ETH' ? 2 : 3
+  if (!Array.isArray(body.balances) || body.balances.length !== balanceCount || body.balances.some(row => !row || row.before !== row.after)) {
+    throw new CheckError('record', 'balances are incomplete or changed')
+  }
   if (!body.observation || !Number.isSafeInteger(body.observation.fromBlock) || !Number.isSafeInteger(body.observation.toBlock) || body.observation.minutes !== state.options.follow) {
     throw new CheckError('record', 'observation is incomplete')
   }
@@ -3313,7 +3472,8 @@ function assertRejectedPass (body) {
     if (body[key] !== undefined) throw new CheckError('record', `unexpected ${key}`)
   }
   const names = Array.isArray(body.screenshots) ? body.screenshots.map(item => item && item.file) : []
-  if (names.length !== REJECT_FLOW_SHOTS.length || REJECT_FLOW_SHOTS.some((name, index) => names[index] !== name)) {
+  const expectedShots = rejectFlowShots()
+  if (names.length !== expectedShots.length || expectedShots.some((name, index) => names[index] !== name)) {
     throw new CheckError('screenshots', 'screenshot set changed')
   }
 }
@@ -3415,7 +3575,7 @@ function assertRehearsalPass (body) {
 
 function assertPurchasePass (body) {
   if (body.walletStateCleared !== true) throw new CheckError('cleanup', 'wallet state was not cleared')
-  if (body.asset !== 'USDT' || body.mode !== 'purchase') throw new CheckError('record', 'asset or mode is wrong')
+  if (body.asset !== selectedAsset().symbol || body.mode !== 'purchase') throw new CheckError('record', 'asset or mode is wrong')
   if (body.baselineSource !== PURCHASE_BASELINE_SOURCE) throw new CheckError('record', 'baselineSource is wrong')
   if (body.humanStep !== 'bank transfer by the account holder') throw new CheckError('record', 'humanStep is wrong')
   if (!body.backend || body.backend.state !== 'Completed') throw new CheckError('backend-state', 'backend state is not Completed')
@@ -3440,7 +3600,7 @@ function assertPass (body) {
   if (body.walletInterface !== WALLET_INTERFACE) throw new CheckError('record', 'walletInterface changed')
   const ibanLabel = productionTarget() ? PRODUCTION_IBAN_LABEL : IBAN_LABEL
   if (body.ibanCountryAndClearing !== ibanLabel) throw new CheckError('record', 'iban label changed')
-  if (productionTarget() && body.mode !== 'purchase' && body.feePaidBy !== 'paymaster') throw new CheckError('record', 'feePaidBy is not paymaster')
+  if (productionTarget() && body.mode === 'sale' && body.feePaidBy !== 'paymaster') throw new CheckError('record', 'feePaidBy is not paymaster')
   if (productionTarget() && body.mode === 'sale' && String(body.paymaster).toLowerCase() === String(body.account).toLowerCase()) {
     throw new CheckError('userop-event', 'paymaster is the account')
   }
@@ -3457,8 +3617,8 @@ function assertPass (body) {
   const asset = selectedAsset()
   if (body.asset !== asset.symbol || body.mode !== 'sale') throw new CheckError('record', 'asset or mode is wrong')
   const expectedStatus = body.backend.state === 'Completed' ? 'completed' : 'in_progress'
-  if (body.backend.state !== 'PayoutInProgress' && body.backend.state !== 'Completed') {
-    throw new CheckError('module-status', 'module status does not match the sale')
+  if (!bookedStates().includes(body.backend.state)) {
+    throw new CheckError(productionTarget() ? 'booking-incomplete' : 'module-status', 'backend state is not a passing booking state')
   }
   if (!body.moduleStatus || body.moduleStatus.cryptoAsset !== asset.symbol || body.moduleStatus.fiatCurrency !== 'EUR' || body.moduleStatus.status !== expectedStatus) {
     throw new CheckError('module-status', 'module status does not match the sale')
@@ -3602,12 +3762,7 @@ function releaseResources () {
     try {
       releaseAccountLock()
     } catch (error) { cleanupWarning(error) }
-    try {
-      if (state.lockHeld) {
-        rmdirSync(state.lockDir)
-        state.lockHeld = false
-      }
-    } catch (error) { cleanupWarning(error) }
+    try { releaseSimulatorLock() } catch (error) { cleanupWarning(error) }
   })()
   return state.releasePromise
 }
@@ -3671,12 +3826,7 @@ async function forceSignalExit () {
     await writeFail(new CheckError('interrupted', 'received a second signal during the purchase'))
   }
   try { releaseAccountLock() } catch (error) { cleanupWarning(error) }
-  try {
-    if (state.lockHeld) {
-      rmdirSync(state.lockDir)
-      state.lockHeld = false
-    }
-  } catch (error) { cleanupWarning(error) }
+  try { releaseSimulatorLock() } catch (error) { cleanupWarning(error) }
   process.exit(state.signalExitCode)
 }
 
@@ -3746,7 +3896,7 @@ async function main () {
     }
   }
   if (options.send || options.rehearse) installSignalHandlers()
-  if (options.send) takeLock(simulatorLockPath())
+  if (options.send) takeSimulatorLock()
   const prelude = await preflight(options)
   if (state.interrupted) await state.signalPromise
   if (!options.send && !options.rehearse) {
@@ -3785,7 +3935,7 @@ async function main () {
       backendCommitStart: prelude.backendCommitStart,
       account: prelude.account,
       ibanCountryAndClearing: productionTarget(options) ? PRODUCTION_IBAN_LABEL : IBAN_LABEL,
-      asset: options.buy ? 'USDT' : selectedAsset().symbol,
+      asset: selectedAsset().symbol,
       mode: options.buy ? 'purchase' : options.reject ? 'rejected' : 'sale'
     }
     if (productionTarget(options) && !options.buy) {

@@ -19,7 +19,7 @@ import { Contract, JsonRpcProvider, getAddress, id, parseUnits, zeroPadValue } f
 import { chromium } from 'playwright'
 import { numberText, parseNumbers } from '../src/json.js'
 import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
-import { captureEvidenceImage, isTransactionHash, readDfxJson, readDfxText, stopEvidenceScans } from './dfx-live-io.mjs'
+import { captureEvidenceImage, isTransactionHash, readDfxJson, readDfxText, readSigningSeed, stopEvidenceScans } from './dfx-live-io.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -200,17 +200,11 @@ async function screenshotExplorer (options, runId, hash) {
 }
 
 async function privateSeed (path) {
-  let file
   try {
-    file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW)
-    const stat = await file.stat()
-    if (!stat.isFile() || stat.uid !== process.getuid() || (stat.mode & 0o077) !== 0) throw new Error()
-    const seed = (await file.readFile('utf8')).trim()
-    if (!seed) throw new Error()
-    return seed
+    return await readSigningSeed(path)
   } catch {
-    throw new NotRunError('Seed file must be a non-empty regular file owned by the current user with owner-only permissions and must not be a symlink')
-  } finally { if (file) await file.close().catch(() => {}) }
+    throw new NotRunError('Seed file must be a non-empty regular file owned by the current user with mode 0600 or 0400 and must not be a symlink')
+  }
 }
 
 async function createPrivate (path) {
