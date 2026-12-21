@@ -136,19 +136,29 @@ export function maskedShape (part) {
   return `(shape ${text.replace(/\p{L}/gu, 'A').replace(/\p{N}/gu, '9')}, ${length} character${length === 1 ? '' : 's'})`
 }
 
-// Wallet and DFX screens: a short part or an amount or time with a unit cannot carry a run value.
-// Parts of one or two characters pass, parts of three characters pass unless they are hex-looking,
-// and one to seven digits with one to three letters before or after pass unless the letters are all a-f.
+// One to seven digits directly followed by a unit of this list, in lower case: an amount, a time or an
+// ordinal such as 24h, 7m, 10x or 1st. An IBAN group is all digits or starts with the country code,
+// so such a fragment cannot be part of one.
+const DIGITS_WITH_UNIT = /^\d{1,7}(?:h|m|s|d|x|min|st|nd|rd|th|eur|chf|usd|usdt|pol)$/u
+
+// Wallet and DFX screens: a part of one or two letters and digits, or digits with a listed unit,
+// cannot carry a run value.
 function isUnitFragment (part) {
   if (!/^[\p{L}\p{N}]+$/u.test(part)) return false
-  const length = [...part].length
-  if (length <= 2) return true
-  if (length === 3 && !HEX_PART.test(part)) return true
-  const unit = /^\d{1,7}(\p{L}{1,3})$/u.exec(part) ?? /^(\p{L}{1,3})\d{1,7}$/u.exec(part)
-  return unit !== null && !/^[a-f]+$/i.test(unit[1])
+  return [...part].length <= 2 || DIGITS_WITH_UNIT.test(part)
 }
 
-export async function assertEvidenceImage (file, source, values, run, fail, iban = '', kind = screenshotKind(file)) {
+// A value the screenshot must not show, compared without whitespace, punctuation and symbols: from
+// eight characters on anywhere in the joined OCR text, like the payout IBAN tail; a shorter value
+// only as a whole word of the OCR text, so it does not match inside unrelated digits.
+function showsPrivateValue (value, ocrText, compactOcr) {
+  const compactValue = String(value).replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase()
+  if (compactValue === '') return false
+  if (compactValue.length >= 8) return compactOcr.includes(compactValue)
+  return ocrText.toUpperCase().split(/[\s\p{P}\p{S}]+/u).includes(compactValue)
+}
+
+export async function assertEvidenceImage (file, source, values, run, fail, iban = '', kind = screenshotKind(file), privateValues = []) {
   let words
   let ocr
   let barcode
@@ -162,15 +172,28 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     fail(`${kind}: screenshot vocabulary or scanners unavailable`)
   }
   if (ocr.code !== 0 || (barcode.code !== 0 && barcode.code !== 4)) fail(`${kind}: screenshot scanners could not read the image`)
-  if (barcode.code === 0 || barcode.stdout.length > 0) fail(`${kind}: scannable code refused ${maskedShape(String(barcode.stdout).trim())}`)
+  // Only the length: the punctuation and line breaks of a payment code would show its field layout.
+  if (barcode.code === 0 || barcode.stdout.length > 0) {
+    const length = [...String(barcode.stdout).trim()].length
+    fail(`${kind}: scannable code refused (${length} character${length === 1 ? '' : 's'} decoded)`)
+  }
   const runValues = evidenceValues(values)
   const hexValues = values.filter(value => typeof value === 'string' && RUN_HEX_VALUE.test(value)).map(value => value.toLowerCase())
   const isRunValue = part => runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues)
   const tokens = ocr.stdout.match(/\S+/gu) ?? []
   if (tokens.length === 0) fail(`${kind}: screenshot OCR returned no tokens`)
+  const compactOcr = tokens.join('').replace(/[\p{P}\p{S}]/gu, '').toUpperCase()
+  // Every kind, first: private values such as the bank reference of a fiat payout.
+  for (const value of [privateValues].flat()) {
+    if (typeof value !== 'string' || !showsPrivateValue(value, ocr.stdout, compactOcr)) continue
+    const compactValue = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase()
+    fail(`${kind}: refused private value with ${tokenClass(compactValue)} ${maskedShape(compactValue)}`)
+  }
+  // Digits with a listed lower-case unit are left out of the IBAN-shape join as well: they cannot be
+  // part of an IBAN group, and glued to the next words they would look like a country code and check digits.
   if (kind !== 'explorer') {
     const omitFromIbanCheck = part => !/^\d+$/.test(part) &&
-      (runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))
+      (DIGITS_WITH_UNIT.test(part) || runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))
     const remaining = tokens.map(token => token.replace(EVIDENCE_PARTS, part => {
       if (omitFromIbanCheck(part)) return ''
       if (!TRUNCATION.test(part)) return part
@@ -181,7 +204,6 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
   }
   // Every kind, the explorer included: the known payout IBAN by its last eight characters
   // (the whole IBAN contains them).
-  const compactOcr = tokens.join('').replace(/[\p{P}\p{S}]/gu, '').toUpperCase()
   for (const value of [iban].flat()) {
     const tail = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase().slice(-8)
     if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)} ${maskedShape(tail)}`)

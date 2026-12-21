@@ -1,6 +1,6 @@
 {
   "title": "Hybrid real runs",
-  "scope": "Covers e2e/real-sell.mjs, e2e/real-buy.mjs, e2e/bundler-send.mjs and e2e/safe-rescue.mjs. A passing sell executes the chain transfer and sandbox recognition. The smart-account sell passes bundlerUrl through, and the default URL is the public Candide Sepolia bundler [ref 0]; that registration sets no paymaster field [ref 1]. bundler-send.mjs uses the bundler URL the caller passes and sets no paymaster field [ref 2]. Those two bundlers are not stand-ins. No script in this set names a paymaster. Every sale checks its EOA against the sandbox allowlist before sign-in, and a smart-account sale also derives the caller-selected Safe and checks it [ref 3]. The sell script [ref 4] and buy script [ref 5] capture evidence through the shared helper, which stages and scans each image before keeping it [ref 6]. Outside explorer images, the scanner retains digit-only parts and removes exact run values and renderings and matching run-hex fragments with at least eight normalized characters and either 0x or a letter from a to f. It joins the remaining text without whitespace and checks it for IBAN-shaped text [ref 7]. Observation of the sale ends at booking (PayoutInProgress or Completed). The bank payout is not observed.",
+  "scope": "Covers e2e/real-sell.mjs, e2e/real-buy.mjs, e2e/bundler-send.mjs and e2e/safe-rescue.mjs. A passing sell executes the chain transfer and sandbox recognition. The smart-account sell passes bundlerUrl through, and the default URL is the public Candide Sepolia bundler [ref 0]; that registration sets no paymaster field [ref 1]. bundler-send.mjs uses the bundler URL the caller passes and sets no paymaster field [ref 2]. Those two bundlers are not stand-ins. No script in this set names a paymaster. Every sale checks its EOA against the sandbox allowlist before sign-in, and a smart-account sale also derives the caller-selected Safe and checks it [ref 3]. The sell script [ref 4] and buy script [ref 5] capture evidence through the shared helper, which stages and scans each image before keeping it [ref 6]. Outside explorer images, the scanner retains digit-only parts and removes exact run values and renderings, matching run-hex fragments with at least eight normalized characters and either 0x or a letter from a to f, and digits followed by a listed lower-case unit such as 24h. It joins the remaining text without whitespace and checks it for IBAN-shaped text [ref 7]. Observation of the sale ends at booking (PayoutInProgress or Completed). The bank payout is not observed.",
   "refs": [
     {
       "file": "e2e/real-sell.mjs",
@@ -97,7 +97,7 @@
       "anchor": [
         "if (kind !== 'explorer') {",
         "const omitFromIbanCheck = part => !/^\\d+$/.test(part) &&",
-        "(runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))",
+        "(DIGITS_WITH_UNIT.test(part) || runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))",
         "const remaining = tokens.map(token => token.replace(EVIDENCE_PARTS, part => {",
         "if (omitFromIbanCheck(part)) return ''",
         "if (!TRUNCATION.test(part)) return part",

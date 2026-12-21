@@ -422,7 +422,7 @@
       "component": "Pending user operations at the bundler",
       "status": "mixed — the patched wallet's own count of the user operations it signs and submits stands in for the bundler's pending list",
       "statusKind": "mixed",
-      "mechanism": "On the gasless networks the patched starter raises a count in its data container before it asks the account to sign and submit a sponsored user operation [ref 0]. On production the runner reads that count before flow 2 and again after the send or the observation window. A production sale requires it to rise by exactly one [ref 1]. A production rejection requires it unchanged [ref 2], and only then does the account lock release the attempt [ref 3]. An unreadable count before flow 2 ends the run as not run; after flow 2 it fails the run with the lock held.",
+      "mechanism": "On the gasless networks the patched starter raises a count in its data container before it asks the account to sign and submit a sponsored user operation [ref 0]. On production the runner reads that count before flow 2 and again after the send or the observation window. A production sale requires it to rise by exactly one [ref 1]. A production rejection hands both counts to the account lock [ref 2], which releases the attempt only when they are two equal readable counts [ref 3]; that is the only comparison of the counts in a rejection, and any other outcome fails the run. An unreadable count before flow 2 ends the run as not run; after flow 2 it fails the run with the lock held.",
       "insteadOf": "a read of the bundler's pending user operations for the account, which the runner does not perform",
       "doesNotProve": "An unchanged count does not prove that no other wallet, device or process holds a user operation of the account at the bundler; it proves only that this wallet submitted none.",
       "refs": [
@@ -451,7 +451,7 @@
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "if (production && userOperationsAfter !== userOperationsBefore) throw new CheckError('user-operations', 'the wallet signed or submitted a user operation during the rejection')"
+            "if (!send.settleRejected(userOperationsBefore, userOperationsAfter)) {"
           ],
           "span": 1,
           "style": {
@@ -498,6 +498,63 @@
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
             "return productionTarget() ? ['Completed'] : ['PayoutInProgress', 'Completed']"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "DFX booking page in the screenshots",
+      "status": "real — the DFX app's public transaction page, opened by uid without a session",
+      "statusKind": "real",
+      "mechanism": "[ref 0] opens the app's transaction page by uid without a session, so the app loads DFX's public transaction payload, which carries no outputTxId for a non-crypto output. [ref 1] keeps outputTxId and outputTxUrl only in transaction rows whose output is Crypto and holds the bank reference of a fiat payout only for the screenshot checks, so no record or log line carries it. Before each booking screenshot [ref 2] fails the capture if the page text shows such a reference, and the scan of every screenshot refuses it with its masked shape [ref 3].",
+      "insteadOf": "the signed-in transaction page of the account holder, which on a completed sale prints the bank remittance reference of the payout",
+      "doesNotProve": "A green run does not prove what the signed-in transaction page shows, and the protocol writer cannot repeat the reference check because no record holds the reference.",
+      "refs": [
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "await read(() => page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?lang=en`))"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (row.outputPaymentMethod === 'Crypto') return row",
+            "const { outputTxId, outputTxUrl, ...rest } = row"
+          ],
+          "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/wallet-ui/run-sale.mjs",
+          "anchor": [
+            "if (shown) throw new CheckError('booking-capture', 'the booking page shows the private bank reference of the payout')"
+          ],
+          "span": 1,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        },
+        {
+          "file": "e2e/dfx-live-io.mjs",
+          "anchor": [
+            "fail(`${kind}: refused private value with ${tokenClass(compactValue)} ${maskedShape(compactValue)}`)"
           ],
           "span": 1,
           "style": {

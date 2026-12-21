@@ -466,6 +466,8 @@ function assertSale (record, label) {
   const backend = record.backend
   if (!backend || typeof backend !== 'object' || Array.isArray(backend)) fail(label, 'backend is missing')
   assertBackendHash(backend.inputTxId, hash, 'inputTxId')
+  // The outputTxId of a sale is the private bank reference of the payout; the runner never records it.
+  if (Object.hasOwn(backend, 'outputTxId') || Object.hasOwn(backend, 'outputTxUrl')) fail(label, 'backend carries the payout reference')
   // Production books a sale to Completed; PayoutInProgress is not a finished production sale.
   if (backend.state !== 'Completed') fail(label, 'backend state is not Completed')
   if (backend.outputDate != null && (typeof backend.outputDate !== 'string' || !Number.isFinite(Date.parse(backend.outputDate)))) {

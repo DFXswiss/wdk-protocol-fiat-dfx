@@ -50,6 +50,7 @@ const BUNDLE_ID = 'io.tether.wdk.starter.reactnative'
 // The patched starter counts every sponsored user operation it signs and submits in this file
 // under Documents in its data container (src/wdk/userOperationCount.ts in starter.patch).
 const USER_OPERATION_COUNT_FILE = 'wdk-e2e-user-operations.json'
+const USER_OPERATION_COUNT_MAX_BYTES = 4096
 const send = trackSend()
 const CHAIN_ID = 11155111n
 const PRODUCTION_CHAIN_ID = 137n
@@ -287,7 +288,10 @@ const state = {
   copiedShots: [],
   evidence: {},
   secrets: [],
-  ibanPatterns: []
+  ibanPatterns: [],
+  // Bank references of fiat payouts (outputTxId of a row whose output is not crypto). DFX treats
+  // them as private: they stay out of rows, records and logs and must not appear on a screenshot.
+  privateReferences: new Set()
 }
 
 function redact (value) {
@@ -1425,7 +1429,8 @@ async function assertShotRedacted (file, source, deadline = state.runDeadline) {
     if (state.interrupted) throw new CheckError('interrupted', 'run interrupted during screenshot scanning')
     return runCapture(command, args, 'ignore', { deadline })
   }
-  await assertEvidenceImage(file, source, values, scan, message => { throw new CheckError('screenshots', message) }, state.saleIban)
+  await assertEvidenceImage(file, source, values, scan, message => { throw new CheckError('screenshots', message) }, state.saleIban,
+    undefined, [...state.privateReferences])
 }
 
 function registerShot (file, path) {
@@ -2240,6 +2245,19 @@ async function bindDepositAddress (session, iban, clipboardAddress) {
   }
 }
 
+// The authenticated transaction list carries, for a sale, the bank remittance reference of the payout
+// as outputTxId (DFX's public payload strips it for a non-crypto output). Only a crypto output keeps
+// outputTxId and outputTxUrl in the row; any other row drops both, and the reference is kept only
+// in state.privateReferences, for the screenshot checks.
+function withoutPrivateOutput (row) {
+  if (row.outputPaymentMethod === 'Crypto') return row
+  const { outputTxId, outputTxUrl, ...rest } = row
+  const text = numberText(outputTxId)
+  const reference = typeof text === 'string' ? text.trim() : ''
+  if (reference !== '') state.privateReferences.add(reference)
+  return rest
+}
+
 async function readTransactions (session, preflight = false, deadline = Date.now() + 30_000) {
   const fail = (check, message) => {
     if (preflight) throw new NotRunError(`not run: ${message}`)
@@ -2273,7 +2291,7 @@ async function readTransactions (session, preflight = false, deadline = Date.now
   if (!Array.isArray(body)) fail('backend-shape', 'transaction list was not an array')
   const rows = body.map(row => row && typeof row === 'object' && !Array.isArray(row)
     ? {
-        ...row,
+        ...withoutPrivateOutput(row),
         id: numberText(row.id),
         uid: numberText(row.uid),
         reason: numberText(row.reason),
@@ -2481,6 +2499,21 @@ async function captureExplorer (browser, hash) {
   }
 }
 
+// The page text must not hold a known bank reference of a fiat payout. Compared without whitespace,
+// punctuation and symbols: from eight characters on anywhere in the text, a shorter one as a whole word.
+async function assertNoPrivateReference (page) {
+  const references = [...state.privateReferences]
+  if (references.length === 0) return
+  const shown = await page.evaluate(values => {
+    const text = (globalThis.document.body?.innerText || '').toUpperCase()
+    const clean = value => value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase()
+    const compactText = clean(text)
+    const words = text.split(/[\s\p{P}\p{S}]+/u)
+    return values.map(clean).some(value => value !== '' && (value.length >= 8 ? compactText.includes(value) : words.includes(value)))
+  }, references)
+  if (shown) throw new CheckError('booking-capture', 'the booking page shows the private bank reference of the payout')
+}
+
 async function captureBookingPage (browser, session, uid, expected, keep, onCompleted, deadline) {
   const name = bookingShotName(uid, session)
   const filePath = absentShot(name, 'booking-capture')
@@ -2489,7 +2522,10 @@ async function captureBookingPage (browser, session, uid, expected, keep, onComp
   try {
     context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } })
     const page = await read(() => context.newPage())
-    await read(() => page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?session=${encodeURIComponent(session)}&lang=en`))
+    // Without a session the app loads the public transaction by uid (GET /v1/transaction/single?uid=
+    // without Authorization), which shows the id, type, state and hashes but not the bank reference
+    // of a fiat payout. With a session the page of a completed sale prints that reference.
+    await read(() => page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?lang=en`))
     const stateCheck = expected.find(item => item.label === 'State')
     const waitForState = async () => {
       try {
@@ -2519,6 +2555,7 @@ async function captureBookingPage (browser, session, uid, expected, keep, onComp
         keep = keep.map(value => value === stateCheck.value ? shown : value)
         stateCheck.value = shown
       }
+      await read(() => assertNoPrivateReference(page))
       await read(() => maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], true, 'booking', keep, 'booking-capture'))
       const after = await waitForState()
       if (after === shown) break
@@ -2825,8 +2862,18 @@ async function readUserOperationCount (account) {
     const container = await runCapture('xcrun', ['simctl', 'get_app_container', state.udid, BUNDLE_ID, 'data'], 'ignore')
     const dir = container.code === 0 ? oneLine(container.stdout) : ''
     if (!isAbsolute(dir)) return null
-    const text = await readFile(join(dir, 'Documents', USER_OPERATION_COUNT_FILE), { encoding: 'utf8', flag: constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK })
-    return parseUserOperationCount(text, account)
+    const file = await open(join(dir, 'Documents', USER_OPERATION_COUNT_FILE), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK)
+    try {
+      // A regular file of at most 4 KiB; the count file of the patched starter is a few dozen bytes.
+      const stat = await file.stat()
+      if (!stat.isFile() || stat.size > USER_OPERATION_COUNT_MAX_BYTES) return null
+      const buffer = Buffer.alloc(USER_OPERATION_COUNT_MAX_BYTES + 1)
+      const { bytesRead } = await file.read(buffer, 0, buffer.length, 0)
+      if (bytesRead > USER_OPERATION_COUNT_MAX_BYTES) return null
+      return parseUserOperationCount(buffer.subarray(0, bytesRead).toString('utf8'), account)
+    } finally {
+      await file.close().catch(() => {})
+    }
   } catch (error) {
     if (error instanceof CheckError && error.failedCheck === 'interrupted') throw error
     return null
@@ -2893,8 +2940,8 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   }
   if (nonceAfter !== nonceBefore || noncePending !== nonceAfter) throw new CheckError('nonce', 'nonce changed')
   if (production && entryNonceAfter !== entryNonceBefore) throw new CheckError('nonce', 'EntryPoint nonce changed')
-  if (production && userOperationsAfter === null) throw new CheckError('user-operations', 'the wallet user operation count cannot be read after the observation window')
-  if (production && userOperationsAfter !== userOperationsBefore) throw new CheckError('user-operations', 'the wallet signed or submitted a user operation during the rejection')
+  // The user operation count is compared once, by send.settleRejected below, which also decides
+  // whether the account lock releases the attempt.
   if (production) {
     const after = await productionRejectBalances(prelude, depositAddress, toBlock)
     state.evidence.balances = productionRejectRows(prelude.account, depositAddress, before, after)
@@ -2914,9 +2961,14 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
   state.evidence.backend = { newSaleRows: fresh.length, baselineRows: baseline.length }
   if (fresh.length !== 0) throw new CheckError('backend-no-sale', `found ${fresh.length} new ${asset.symbol} sales`)
   // Nonces, balances, the backend list and, on production, the wallet's user operation count show
-  // that nothing was sent: the account lock may be released.
+  // that nothing was sent: the account lock may be released. settleRejected is the only comparison of
+  // the counts: it releases the attempt only for two equal readable counts and keeps it pending otherwise.
   if (production) {
-    if (!send.settleRejected(userOperationsBefore, userOperationsAfter)) throw new CheckError('user-operations', 'the wallet user operation count changed')
+    if (!send.settleRejected(userOperationsBefore, userOperationsAfter)) {
+      throw new CheckError('user-operations', userOperationsAfter === null
+        ? 'the wallet user operation count cannot be read after the observation window'
+        : 'the wallet signed or submitted a user operation during the rejection')
+    }
   } else {
     send.settleRejectedPlainAccount()
   }
@@ -3469,7 +3521,9 @@ async function sendAndCheck (prelude) {
   state.evidence.depositAddress = depositAddress
   await bindDepositAddress(session, iban, depositAddress)
   // Sepolia flow 1 takes sell-widget-open; it is scanned with the bound deposit address before flow 2 starts.
-  if (state.shotSources.has('sell-widget-open.png')) await assertPreSendShots(['sell-widget-open.png'])
+  // Whenever the target expects that shot, a missing one ends the run here with nothing sent.
+  const preSendShots = (options.reject ? rejectFlowShots() : saleFlowShots()).filter(name => name === 'sell-widget-open.png')
+  if (preSendShots.length > 0) await assertPreSendShots(preSendShots)
   assertNoForeignMaestro(true)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
   if (options.reject) {
