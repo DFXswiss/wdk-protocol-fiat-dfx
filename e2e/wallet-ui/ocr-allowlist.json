@@ -1,0 +1,57 @@
+{
+  "buy-widget-open": [
+    "about", "amount", "application", "bank", "banking", "buy", "continue",
+    "details", "dfx", "done", "estimated", "eur", "euro", "exchange", "fee",
+    "fees", "get", "important", "in", "info", "information", "of", "payment",
+    "please", "polygon", "purchase", "rate", "receive", "remittance", "sell",
+    "spend", "swap", "tether", "this", "transfer", "usdt", "using", "via", "you",
+    "your"
+  ],
+  "sell-widget-open": [
+    "add", "amount", "bank", "continue", "dfx", "done", "estimated", "eth",
+    "ethereum", "eur", "fee", "fees", "get", "iban", "in", "information",
+    "or", "payment", "receive", "select", "sell", "sepolia", "send", "spend",
+    "transfer", "usdt", "you", "your"
+  ],
+  "send-review": [
+    "account", "amount", "back", "confirm", "estimated", "fee", "fees", "free",
+    "from", "gas", "gasless", "go", "network", "on", "polygon", "recipient",
+    "review", "send", "sponsored", "to", "total", "transaction", "usdt", "wallet", "you"
+  ],
+  "send-success": [
+    "amount", "back", "block", "copy", "done", "explorer", "fee", "from",
+    "hash", "home", "network", "on", "polygon", "polygonscan", "recipient",
+    "send", "sent", "success", "successful", "successfully", "to", "transaction",
+    "usdt", "view", "wallet", "was", "you"
+  ],
+  "send-rejected": [
+    "address", "amount", "back", "balance", "cancel", "enter", "estimated",
+    "fee", "max", "network", "paste", "recipient", "review", "send", "to",
+    "tokens", "wallet"
+  ],
+  "booking": [
+    "amount", "bank", "buy", "completed", "date", "dfx", "details", "eur",
+    "exchange", "fee", "fees", "hash", "id", "in", "input", "method", "of",
+    "on", "output", "paid", "payment", "payout", "payoutinprogress", "polygon",
+    "price", "progress", "rate", "received", "sell", "standard", "state", "status",
+    "transaction", "transfer", "type", "tx", "usdt", "value", "view"
+  ],
+  "hybrid-widget-loaded": [
+    "account", "add", "amount", "bank", "continue", "dfx", "estimated", "eth",
+    "ethereum", "eur", "fee", "fees", "iban", "information", "payment", "receive",
+    "select", "sell", "sepolia", "send", "transfer", "usdt", "your"
+  ],
+  "hybrid-payment-information": [
+    "account", "address", "amount", "bank", "copy", "deposit", "dfx", "estimated",
+    "eth", "ethereum", "eur", "fee", "fees", "iban", "information", "network",
+    "payment", "receive", "sell", "send", "sepolia", "transfer", "usdt", "your"
+  ],
+  "hybrid-booking": [
+    "amount", "bank", "completed", "date", "dfx", "details", "eth", "ethereum",
+    "eur", "exchange", "fee", "fees", "hash", "id", "input", "method", "output",
+    "paid", "payment", "payout", "price", "progress", "rate", "received", "sell",
+    "sepolia", "standard", "state", "status", "transaction", "transfer", "type",
+    "tx", "usdt", "value", "view"
+  ],
+  "explorer": []
+}

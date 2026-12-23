@@ -1,0 +1,18 @@
+appId: io.tether.wdk.starter.reactnative
+---
+# Part 3 starts on the review screen that sell-2-review.yaml left and the runner scanned.
+# It checks that the same review is still shown, then taps send-confirm once.
+- assertVisible:
+    id: "send-confirm"
+- assertVisible: "${REVIEW_AMOUNT}"
+# The runner sets NETWORK_TEXT (Sepolia: Ethereum \(Sepolia\), production: Polygon).
+- assertVisible: "${NETWORK_TEXT}"
+- assertVisible: "${DEP_HEAD}\\.\\.\\.${DEP_TAIL}"
+- tapOn:
+    id: "send-confirm"
+    retryTapIfNoChange: false
+- extendedWaitUntil:
+    visible:
+      id: "send-success-hash"
+    timeout: 180000
+- takeScreenshot: send-success
