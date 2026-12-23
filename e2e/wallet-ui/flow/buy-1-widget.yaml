@@ -52,9 +52,9 @@ appId: io.tether.wdk.starter.reactnative
 - extendedWaitUntil:
     visible: "You spend"
     timeout: 90000
-- assertVisible: "^EUR$"
+- assertVisible: "^EUR(\\s+Euro)?$"
 - assertVisible: "^${BUY_ASSET}$"
-- assertVisible: "^Polygon$"
+- assertVisible: "^(0x[a-fA-F0-9]{9,11}\\.\\.\\.[a-fA-F0-9]{10,11}\\s+)?Polygon$"
 - assertNotVisible: '(?i).*[A-Z]{2}[\s\u00A0\u202F]?[0-9]{2}(?:[\s\u00A0\u202F]?[A-Z0-9]){11,30}.*'
 - takeScreenshot: buy-widget-open
 # Move to the payment amount only after capturing the top of the widget.

@@ -604,9 +604,9 @@
         {
           "file": "e2e/wallet-ui/flow/buy-1-widget.yaml",
           "anchor": [
-            "- assertVisible: \"^EUR$\"",
+            "- assertVisible: \"^EUR(\\\\s+Euro)?$\"",
             "- assertVisible: \"^${BUY_ASSET}$\"",
-            "- assertVisible: \"^Polygon$\""
+            "- assertVisible: \"^(0x[a-fA-F0-9]{9,11}\\\\.\\\\.\\\\.[a-fA-F0-9]{10,11}\\\\s+)?Polygon$\""
           ],
           "span": 3,
           "style": {

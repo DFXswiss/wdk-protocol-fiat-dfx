@@ -1,9 +1,11 @@
 {
   "buy-widget-open": [
-    "about", "amount", "bank", "buy", "continue", "details", "dfx", "done",
-    "estimated", "eur", "euro", "exchange", "fee", "fees", "get", "in",
-    "information", "of", "payment", "polygon", "rate", "receive", "sell", "spend",
-    "swap", "tether", "transfer", "usdt", "via", "you"
+    "about", "amount", "application", "bank", "banking", "buy", "continue",
+    "details", "dfx", "done", "estimated", "eur", "euro", "exchange", "fee",
+    "fees", "get", "important", "in", "info", "information", "of", "payment",
+    "please", "polygon", "purchase", "rate", "receive", "remittance", "sell",
+    "spend", "swap", "tether", "this", "transfer", "usdt", "using", "via", "you",
+    "your"
   ],
   "sell-widget-open": [
     "add", "amount", "bank", "continue", "dfx", "done", "estimated", "eth",

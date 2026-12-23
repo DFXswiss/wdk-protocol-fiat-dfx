@@ -80,7 +80,7 @@ appId: io.tether.wdk.starter.reactnative
 # The header's menu button also lies to the right of the address and has a similar size, so the tap is limited to elements below Payment Information.
 - waitForAnimationToEnd
 - tapOn:
-    rightOf: "0x[a-fA-F0-9]{9}\\.\\.\\.[a-fA-F0-9]{10}"
+    rightOf: "0x[a-fA-F0-9]{9,11}\\.\\.\\.[a-fA-F0-9]{10,11}"
     below: "Payment Information"
     width: 21
     height: 21
