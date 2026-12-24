@@ -36,7 +36,6 @@
       ".github/workflows/codeql.yml"
     ],
     "ignored_workflows": [
-      ".github/workflows/a38-guard.yml",
       ".github/workflows/ci-on-ready.yaml"
     ],
     "required_checks": {
