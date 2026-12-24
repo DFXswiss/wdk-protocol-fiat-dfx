@@ -79,11 +79,6 @@
   ],
   "exclusions": [
     {
-      "workflow": ".github/workflows/a38-guard.yml",
-      "job": "guard",
-      "reason": "A38 report guard bot itself (trusted base audit of the author report). Not part of the measured local suite."
-    },
-    {
       "workflow": ".github/workflows/auto-release-pr.yaml",
       "job": "create-release-pr",
       "reason": "Housekeeping bot that opens the develop to main release pull request. Not author CI."
