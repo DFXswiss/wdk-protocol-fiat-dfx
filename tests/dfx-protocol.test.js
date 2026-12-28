@@ -664,7 +664,7 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     test.each([
       ['quoteBuy', 'buy', 1020n, '10.2', '10.2', '10.2'],
       ['quoteBuy', 'buy', 1020n, '10.2', '10.19', '10.2'],
-      ['quoteBuy', 'buy', 10001n, '100.01', '100', '100.01'],
+      ['quoteBuy', 'buy', 29n, '0.29', '0.28', '0.29'],
       ['quoteSell', 'sell', 1020n, '10.2', '10.2', '10.2']
     ].filter(([CASE_METHOD]) => CASE_METHOD === METHOD))('%s returns the requested %s fiat amount %s for request %s and echo %s', async (CASE_METHOD, DIRECTION, fiatAmount, literal, echoed, rate) => {
       const buy = DIRECTION === 'buy'
@@ -684,6 +684,8 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
 
     test.each([
       ['quoteBuy', 'buy', 'amount', '10.18', { fiatAmount: 1020n }],
+      ['quoteBuy', 'buy', 'amount', '100', { fiatAmount: 10001n }],
+      ['quoteBuy', 'buy', 'amount', '10.99', { fiatAmount: 1100n }],
       ['quoteBuy', 'buy', 'amount', '10.1900000000000001', { fiatAmount: 1020n }],
       ['quoteBuy', 'buy', 'amount', '10.21', { fiatAmount: 1020n }],
       ['quoteBuy', 'buy', 'amount', '0', { fiatAmount: 1n }],

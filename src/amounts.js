@@ -69,8 +69,8 @@ export function matchesQuoteAmount (requested, echoed, source, fiatDecimals) {
     return echoed.eq(amount.prec(5, source ? Big.roundDown : Big.roundHalfUp))
   }
   // DFX floors source fiat after floating-point division by 0.01, which can put a whole
-  // number of cents just below the integer boundary.
-  return source && fiatDecimals === 2 && echoed.eq(amount.minus('0.01'))
+  // number of cents just below the integer boundary. Accept only the cent that this division gives.
+  return source && fiatDecimals === 2 && echoed.eq(new Decimal(Math.floor(Number(requested) / 0.01)).times('0.01'))
 }
 
 export function divideAmounts (numerator, denominator) {

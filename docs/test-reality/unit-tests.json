@@ -1,6 +1,6 @@
 {
   "title": "Unit tests",
-  "scope": "tests/dfx-protocol.test.js supplies the HTTP answers. Authenticated calls through setup() use DummyAccount unless a test passes another account. Constructions outside setup() pass DummyAccount or no account. Three tests replace the clock with Jest fake timers. tests/package.test.js has no stand-in and checks only the wallet dependency version bound.",
+  "scope": "tests/dfx-protocol.test.js supplies the HTTP answers. Authenticated calls through setup() use DummyAccount unless a test passes another account. Constructions outside setup() pass DummyAccount or no account. Three tests replace the clock with Jest fake timers. tests/package.test.js has no stand-in and checks only the wallet dependency version bound. tests/e2e-evidence-image.test.js replaces tesseract and zbarimg with a stub and scans synthetic PNG files. tests/e2e-read-retry.test.js passes an injected clock, an injected pause and mocked reads to the read-retry helper.",
   "entries": [
     {
       "heading": null,
@@ -357,6 +357,62 @@
             "jest.useRealTimers()"
           ],
           "span": 2,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "Screenshot scanners",
+      "status": "fake — stubbed tesseract and zbarimg",
+      "statusKind": "fake",
+      "mechanism": "[ref 0] passes a run function to assertEvidenceImage that returns the test's own OCR text for the original and the masked image and the test's own barcode result, instead of starting tesseract and zbarimg. The images are synthetic PNG files the test builds itself.",
+      "insteadOf": "tesseract and zbarimg reading a real screenshot of a wallet, DFX or explorer page",
+      "doesNotProve": "A green run does not prove what tesseract or zbarimg read from a real screenshot.",
+      "refs": [
+        {
+          "file": "tests/e2e-evidence-image.test.js",
+          "anchor": [
+            "const run = async (command, args) => {",
+            "if (command === 'zbarimg') {",
+            "expect(args.at(-1)).toBe(source)",
+            "return { code: code ? 0 : 4, stdout: code }"
+          ],
+          "span": 4,
+          "style": {
+            "kind": "abs",
+            "backtick": true
+          }
+        }
+      ]
+    },
+    {
+      "heading": null,
+      "headingLevel": null,
+      "component": "Read-retry clock and reads",
+      "status": "fake — injected clock, pause and read functions",
+      "statusKind": "fake",
+      "mechanism": "[ref 0] gives retryRead a clock that starts at 0 and a pause that only advances that clock, so no time passes. The reads are Jest mock functions that resolve or reject with errors the test builds.",
+      "insteadOf": "the process clock and real HTTP or JSON-RPC reads",
+      "doesNotProve": "A green run does not prove the timing of the repeated reads on a real clock or how a real node or the DFX API fails.",
+      "refs": [
+        {
+          "file": "tests/e2e-read-retry.test.js",
+          "anchor": [
+            "function clock (deadline = 60_000) {",
+            "let time = 0",
+            "return {",
+            "deadline,",
+            "check: 'backend-read',",
+            "message: 'read failed',",
+            "now: () => time,",
+            "pause: jest.fn(async ms => { time += ms }),"
+          ],
+          "span": 8,
           "style": {
             "kind": "abs",
             "backtick": true

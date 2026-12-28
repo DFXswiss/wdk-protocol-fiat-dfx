@@ -19,7 +19,7 @@ import { Contract, JsonRpcProvider, getAddress, id, parseUnits, zeroPadValue } f
 import { chromium } from 'playwright'
 import { numberText, parseNumbers } from '../src/json.js'
 import { acquireAccountLock, AccountLockError, extraLockPath, trackSend } from './account-lock.mjs'
-import { captureEvidenceImage, isTransactionHash, readDfxJson, readDfxText, readSigningSeed, stopEvidenceScans } from './dfx-live-io.mjs'
+import { captureEvidenceImage, isTransactionHash, purchaseEvidence, readDfxJson, readDfxText, readSigningSeed, stopEvidenceScans } from './dfx-live-io.mjs'
 
 const require = createRequire(import.meta.url)
 const root = fileURLToPath(new URL('..', import.meta.url))
@@ -581,8 +581,8 @@ async function main () {
       const response = await backendDetail(session, externalId, deadline)
       expired = Boolean(response.expired)
       if (response.data) {
-        if (!backendAtDetection) backendAtDetection = structuredClone(response.data)
-        backend = structuredClone(response.data)
+        if (!backendAtDetection) backendAtDetection = purchaseEvidence(response.data)
+        backend = purchaseEvidence(response.data)
         backendAmounts = { input: response.inputAmount, output: response.outputAmount }
       }
       const next = expired ? 'session expired' : response.missing ? 'not found' : String(response.data?.state ?? 'unknown')

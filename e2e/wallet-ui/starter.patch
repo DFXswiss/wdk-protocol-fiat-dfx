@@ -579,7 +579,7 @@ index 8ac5024..31ca5a3 100644
                style={{
                  flexDirection: 'row',
 diff --git a/src/app/send/review.tsx b/src/app/send/review.tsx
-index 8dc267e..375061a 100644
+index 8dc267e..e329780 100644
 --- a/src/app/send/review.tsx
 +++ b/src/app/send/review.tsx
 @@ -9,6 +9,7 @@ import { useResponsive } from '@/theme/responsive';

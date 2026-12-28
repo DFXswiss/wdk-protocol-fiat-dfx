@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
-import { assertEvidenceImage } from '../e2e/dfx-live-io.mjs'
+import { assertEvidenceImage, purchaseEvidence } from '../e2e/dfx-live-io.mjs'
 
 const width = 965
 const height = 70
@@ -102,6 +102,42 @@ function scan ({ original = 'Completed misreadhash', masked = 'Completed', code 
   return assertEvidenceImage(file, source, values, run, message => { throw new Error(message) }, iban, undefined, references, rect)
 }
 
+describe('purchase evidence record', () => {
+  test('keeps the purchase fields and drops the payer account and payment references', () => {
+    const detail = {
+      id: 357520,
+      uid: 'TFAD32C0C6B68DE72',
+      type: 'Buy',
+      state: 'Completed',
+      inputAsset: 'EUR',
+      inputAmount: '11',
+      outputAsset: 'USDC',
+      outputAmount: '9.4358',
+      outputBlockchain: 'Base',
+      outputTxId: '0x' + 'ab'.repeat(32),
+      externalTransactionId: 'wdk-e2e-buy-1',
+      sourceAccount: 'CH9300762011623852957',
+      chargebackTarget: 'CH9300762011623852957',
+      remittanceInfo: 'ABCD-1234-EF56'
+    }
+    const kept = purchaseEvidence(detail)
+    expect(kept).toEqual({
+      id: 357520,
+      uid: 'TFAD32C0C6B68DE72',
+      type: 'Buy',
+      state: 'Completed',
+      inputAsset: 'EUR',
+      inputAmount: '11',
+      outputAsset: 'USDC',
+      outputAmount: '9.4358',
+      outputBlockchain: 'Base',
+      outputTxId: '0x' + 'ab'.repeat(32),
+      externalTransactionId: 'wdk-e2e-buy-1'
+    })
+    expect(JSON.stringify(kept)).not.toMatch(/CH93|ABCD-1234/)
+  })
+})
+
 describe('booking evidence', () => {
   test.each([2, 6])('decodes all five filters for PNG type %i and changes exactly the verified pixels', async color => {
     const { bytes, rgb } = png(color)
@@ -163,6 +199,14 @@ describe('booking evidence', () => {
   test('the original OCR still detects private references and payout tails', async () => {
     await expect(scan({ original: 'Completed bank-ref-ABCD', references: ['bankrefABCD'] })).rejects.toThrow(/private value/)
     await expect(scan({ original: 'Completed 7612 4398', iban: '76124398' })).rejects.toThrow(/refused OCR/)
+  })
+
+  test('refuses an all-digit bank reference shape on a DFX screen and keeps the explorer page out of it', async () => {
+    await expect(scan({ original: 'Completed 1234-5678-9012', masked: 'Completed 1234-5678-9012' })).rejects.toThrow(/bank-reference-shaped/)
+    await expect(scan({ original: 'Completed 1234–5678–9012', masked: 'Completed' })).rejects.toThrow(/bank-reference-shaped/)
+    await expect(scan({ original: 'Completed 1234 − 5678 ‒ 9012', masked: 'Completed' })).rejects.toThrow(/bank-reference-shaped/)
+    const run = async command => command === 'zbarimg' ? { code: 4, stdout: '' } : { code: 0, stdout: 'Success 1234-5678-9012' }
+    await expect(assertEvidenceImage('explorer-0123456789.png', source, [], run, message => { throw new Error(message) })).resolves.toBeUndefined()
   })
 
   test('accepts a booking date in both the original and masked OCR', async () => {

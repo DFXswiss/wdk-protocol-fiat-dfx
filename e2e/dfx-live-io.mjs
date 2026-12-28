@@ -17,6 +17,7 @@ const TIME_TOKEN = /^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:am|pm|z)?$/i
 const HEX_PART = /^(?:0x)?[\da-f]+$/i
 const RUN_HEX_VALUE = /^0x(?:[\da-f]{40}|[\da-f]{64})$/i
 const IBAN_SHAPED = /[a-z]{2}\d{2}[a-z0-9]{11,30}/i
+const BANK_REFERENCE_SHAPED = /(?<![\p{L}\p{N}])[\da-f]{4} ?[-‐‑‒–—−] ?[\da-f]{4} ?[-‐‑‒–—−] ?[\da-f]{4}(?![\p{L}\p{N}])/iu
 const PUNCTUATION_OR_SYMBOL = /[\p{P}\p{S}]/u
 const TRUNCATION = /\.{2,3}|…/u
 // Keep ellipses between potential hash fragments together for the hex check.
@@ -298,6 +299,9 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     const tail = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase().slice(-8)
     if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)} ${maskedShape(tail)}`)
   }
+  // DFX purchase bank references read XXXX-XXXX-XXXX in hex. An all-digit one would pass the word check
+  // group by group, so the shape itself is refused outside the explorer page.
+  if (kind !== 'explorer' && BANK_REFERENCE_SHAPED.test(ocr.stdout)) fail(`${kind}: refused bank-reference-shaped text`)
   if (verifiedHashBox !== undefined) {
     if (kind !== 'booking' || screenshotKind(file) !== 'booking') fail(`${kind}: unexpected verified hash box`)
     try {
@@ -530,6 +534,21 @@ export async function readAllowedAddresses (path, environment) {
   } catch {
     throw new Error(`--addresses-file must list addresses in a JSON array for ${environment}`)
   }
+}
+
+// The authenticated purchase detail also names the payer's bank account and payment references.
+// A kept record holds only the fields that identify and check the purchase.
+const PURCHASE_EVIDENCE_FIELDS = Object.freeze([
+  'id', 'uid', 'type', 'state', 'inputAsset', 'inputAmount', 'outputAsset', 'outputAmount',
+  'outputBlockchain', 'outputTxId', 'externalTransactionId'
+])
+
+export function purchaseEvidence (row) {
+  const kept = {}
+  for (const field of PURCHASE_EVIDENCE_FIELDS) {
+    if (Object.hasOwn(row, field)) kept[field] = structuredClone(row[field])
+  }
+  return kept
 }
 
 export function isTransactionHash (value) {
