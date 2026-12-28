@@ -17,7 +17,7 @@ const TIME_TOKEN = /^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:am|pm|z)?$/i
 const HEX_PART = /^(?:0x)?[\da-f]+$/i
 const RUN_HEX_VALUE = /^0x(?:[\da-f]{40}|[\da-f]{64})$/i
 const IBAN_SHAPED = /[a-z]{2}\d{2}[a-z0-9]{11,30}/i
-const BANK_REFERENCE_SHAPED = /(?<![\p{L}\p{N}])[\da-f]{4} ?[-‐‑‒–—−] ?[\da-f]{4} ?[-‐‑‒–—−] ?[\da-f]{4}(?![\p{L}\p{N}])/iu
+const BANK_REFERENCE_SHAPED = /(?<![\p{L}\p{N}])[\da-f]{4}\s*[-‐‑‒–—−]\s*[\da-f]{4}\s*[-‐‑‒–—−]\s*[\da-f]{4}(?![\p{L}\p{N}])/iu
 const PUNCTUATION_OR_SYMBOL = /[\p{P}\p{S}]/u
 const TRUNCATION = /\.{2,3}|…/u
 // Keep ellipses between potential hash fragments together for the hex check.
@@ -548,6 +548,8 @@ export function purchaseEvidence (row) {
   for (const field of PURCHASE_EVIDENCE_FIELDS) {
     if (Object.hasOwn(row, field)) kept[field] = structuredClone(row[field])
   }
+  // A fiat payout puts a bank reference into outputTxId; only a transaction hash is kept.
+  if (Object.hasOwn(kept, 'outputTxId') && !isTransactionHash(kept.outputTxId)) kept.outputTxId = null
   return kept
 }
 

@@ -136,6 +136,10 @@ describe('purchase evidence record', () => {
     })
     expect(JSON.stringify(kept)).not.toMatch(/CH93|ABCD-1234/)
   })
+
+  test('keeps outputTxId only when it is a transaction hash', () => {
+    expect(purchaseEvidence({ type: 'Sell', outputTxId: '1234-5678-9012' })).toEqual({ type: 'Sell', outputTxId: null })
+  })
 })
 
 describe('booking evidence', () => {
@@ -205,6 +209,7 @@ describe('booking evidence', () => {
     await expect(scan({ original: 'Completed 1234-5678-9012', masked: 'Completed 1234-5678-9012' })).rejects.toThrow(/bank-reference-shaped/)
     await expect(scan({ original: 'Completed 1234–5678–9012', masked: 'Completed' })).rejects.toThrow(/bank-reference-shaped/)
     await expect(scan({ original: 'Completed 1234 − 5678 ‒ 9012', masked: 'Completed' })).rejects.toThrow(/bank-reference-shaped/)
+    await expect(scan({ original: 'Completed 1234-5678-\n9012', masked: 'Completed' })).rejects.toThrow(/bank-reference-shaped/)
     const run = async command => command === 'zbarimg' ? { code: 4, stdout: '' } : { code: 0, stdout: 'Success 1234-5678-9012' }
     await expect(assertEvidenceImage('explorer-0123456789.png', source, [], run, message => { throw new Error(message) })).resolves.toBeUndefined()
   })

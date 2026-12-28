@@ -686,6 +686,7 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       ['quoteBuy', 'buy', 'amount', '10.18', { fiatAmount: 1020n }],
       ['quoteBuy', 'buy', 'amount', '100', { fiatAmount: 10001n }],
       ['quoteBuy', 'buy', 'amount', '10.99', { fiatAmount: 1100n }],
+      ['quoteBuy', 'buy', 'amount', '1000000000000000.2', { fiatAmount: 100000000000000010n }],
       ['quoteBuy', 'buy', 'amount', '10.1900000000000001', { fiatAmount: 1020n }],
       ['quoteBuy', 'buy', 'amount', '10.21', { fiatAmount: 1020n }],
       ['quoteBuy', 'buy', 'amount', '0', { fiatAmount: 1n }],

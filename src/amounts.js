@@ -70,7 +70,8 @@ export function matchesQuoteAmount (requested, echoed, source, fiatDecimals) {
   }
   // DFX floors source fiat after floating-point division by 0.01, which can put a whole
   // number of cents just below the integer boundary. Accept only the cent that this division gives.
-  return source && fiatDecimals === 2 && echoed.eq(new Decimal(Math.floor(Number(requested) / 0.01)).times('0.01'))
+  const lower = amount.minus('0.01')
+  return source && fiatDecimals === 2 && echoed.eq(lower) && lower.eq(new Decimal(Math.floor(Number(requested) / 0.01)).times('0.01'))
 }
 
 export function divideAmounts (numerator, denominator) {
