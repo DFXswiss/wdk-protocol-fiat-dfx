@@ -59,6 +59,22 @@ export function amountRenderings (text, decimals) {
   return [...renderings]
 }
 
+function shortenedWalletHex (value) {
+  const forms = []
+  for (const prefix of [6, 8, 10, 12]) {
+    for (const suffix of [4, 6, 8]) {
+      forms.push(`${value.slice(0, prefix)}...${value.slice(-suffix)}`)
+    }
+  }
+  return forms
+}
+
+// OCR can misread the slashed zero in the wallet's monospaced address font. Compare only
+// whole tokens to this run's shortened values, collapsing zero runs on both sides (00 equals 0).
+function canonicalShortHex (text) {
+  return text.toLowerCase().replace(/…|\.{2,3}/gu, '...').replace(/[0oq@©]+/gu, '0')
+}
+
 function evidenceValues (values) {
   const allowed = new Set()
   for (const value of values) {
@@ -71,11 +87,9 @@ function evidenceValues (values) {
     }
     if (RUN_HEX_VALUE.test(text)) {
       allowed.add(shortenedTx(text))
-      for (const prefix of [6, 8, 10, 12]) {
-        for (const suffix of [4, 6, 8]) {
-          allowed.add(`${text.slice(0, prefix)}...${text.slice(-suffix)}`)
-          allowed.add(`${text.slice(0, prefix)}…${text.slice(-suffix)}`)
-        }
+      for (const form of shortenedWalletHex(text)) {
+        allowed.add(form)
+        allowed.add(form.replace('...', '…'))
       }
     }
   }
@@ -192,12 +206,21 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     const compactValue = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase()
     fail(`${kind}: refused private value with ${tokenClass(compactValue)} ${maskedShape(compactValue)}`)
   }
+  const explorer = kind === 'explorer'
+  const shortRunHex = new Set()
+  if (!explorer) {
+    for (const value of hexValues) {
+      shortRunHex.add(canonicalShortHex(shortenedTx(value)))
+      for (const form of shortenedWalletHex(value)) shortRunHex.add(canonicalShortHex(form))
+    }
+  }
+  const isShortRunHex = token => !explorer && shortRunHex.has(canonicalShortHex(token))
   // Digits with a listed lower-case unit are left out of the IBAN-shape join as well: IBANs are
   // displayed in upper case, so they are no IBAN group (see DIGITS_WITH_UNIT), and glued to the next words they would look like a country code and check digits.
-  if (kind !== 'explorer') {
+  if (!explorer) {
     const omitFromIbanCheck = part => !/^\d+$/.test(part) &&
       (DIGITS_WITH_UNIT.test(part) || runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))
-    const remaining = tokens.map(token => token.replace(EVIDENCE_PARTS, part => {
+    const remaining = tokens.filter(token => !isShortRunHex(token)).map(token => token.replace(EVIDENCE_PARTS, part => {
       if (omitFromIbanCheck(part)) return ''
       if (!TRUNCATION.test(part)) return part
       return part.split(TRUNCATION).map(piece => omitFromIbanCheck(piece) ? '' : piece).join('…')
@@ -211,7 +234,6 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     const tail = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase().slice(-8)
     if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)} ${maskedShape(tail)}`)
   }
-  const explorer = kind === 'explorer'
   const longDigitsAllowed = text => explorer || [...text.matchAll(LONG_DIGITS)]
     .every(([digits]) => runValues.has(digits) || matchesRunHex(digits, hexValues))
   const permitted = part => {
@@ -222,6 +244,7 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     return isUnitFragment(part) || isRunHexEvidence(part, words, hexValues)
   }
   for (const token of tokens) {
+    if (isShortRunHex(token)) continue
     if (NUMBER_TOKEN.test(token) || DATE_TOKEN.test(token) || TIME_TOKEN.test(token)) {
       if (!longDigitsAllowed(token.replace(/[^\d]+/gu, ' '))) fail(`${kind}: refused OCR token with numbers ${maskedShape(token)}`)
       continue
