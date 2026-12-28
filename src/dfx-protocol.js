@@ -118,10 +118,14 @@ function plainObject (value, name) {
   return value
 }
 
+// Validates and copies the options and their config once, so a caller that changes its object
+// while the call waits for the catalog cannot mix two trades.
 function tradeOptions (options) {
   plainObject(options, 'options')
   if (options.config !== undefined) plainObject(options.config, 'config')
-  return options
+  const copy = { ...options }
+  if (options.config !== undefined) copy.config = { ...options.config }
+  return copy
 }
 
 function localOrigin (value, name) {
@@ -663,7 +667,7 @@ export default class DfxProtocol extends FiatProtocol {
 
   /** @private */
   async _trade (direction, options, widget = false) {
-    tradeOptions(options)
+    options = tradeOptions(options)
     const isFiat = options.fiatAmount !== undefined
     if (isFiat === (options.cryptoAmount !== undefined)) throw new ValueError('Exactly one of fiatAmount and cryptoAmount must be supplied')
     const amount = positiveAmount(isFiat ? options.fiatAmount : options.cryptoAmount)
@@ -760,7 +764,7 @@ export default class DfxProtocol extends FiatProtocol {
 
   /** @private */
   async _widget (direction, options) {
-    tradeOptions(options)
+    options = tradeOptions(options)
     if (!this._hasAccount()) throw new AccountRequiredError('A signing account is required for buy and sell')
     const { asset, currency, source, amount } = await this._trade(direction, options, true)
     const address = await this._accountCall(direction, 'getAddress')

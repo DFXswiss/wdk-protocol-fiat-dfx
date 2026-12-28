@@ -2390,6 +2390,29 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
     })
   })
 
+  describe('options read once', () => {
+    test.each(['buy', 'sell'])('%s keeps the asset, amount and external ID of the call when the caller changes its object meanwhile', async METHOD_NAME => {
+      const { protocol } = setup({ network: 'ethereum' })
+      const options = { ...OPTIONS, config: { externalTransactionId: 'order-A' } }
+      const result = protocol[METHOD_NAME](options)
+      options.cryptoAsset = 'USDT'
+      options.fiatAmount = 1n
+      options.config.externalTransactionId = 'order-B'
+      const EXPECTED_RESULT = widget(METHOD_NAME)
+      expect(await result).toEqual({ [`${METHOD_NAME}Url`]: EXPECTED_RESULT[`${METHOD_NAME}Url`] + '&external-transaction-id=order-A' })
+    })
+
+    test('quoteBuy keeps the asset and amount of the call when the caller changes its object meanwhile', async () => {
+      const { protocol } = setup()
+      const options = { ...OPTIONS }
+      const result = protocol.quoteBuy(options)
+      options.cryptoAsset = 'USDT'
+      options.fiatAmount = 1n
+      expect(await result).toEqual(EXPECTED_QUOTE)
+      expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
+    })
+  })
+
   describe('amount range', () => {
     const ASSET = decimals => ({ 'GET /v1/asset': response([{ ...DUMMY_ASSETS[0], decimals }]) })
     const SELL_ECHO = '{"isValid":true,"amount":1e-40,"estimatedAmount":100,"fees":{"total":0.9},"feesTarget":{"total":1.23}}'
