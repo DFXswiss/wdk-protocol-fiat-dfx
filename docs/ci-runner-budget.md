@@ -5,7 +5,8 @@ The rule behind it is rule 7 of the [Pull request quality rules](https://github.
 The [workflow table](ci-workflows.md) names what starts each workflow on each branch, as the workflow files declare it.
 
 GitHub Actions has been switched off in this repository since 18 November 2026, so none of these jobs runs today.
-Every figure below is an estimate from the last runs before that date.
+Every figure below is an estimate.
+All but one come from the last runs before that date; the figure of the Ready notice job, of which no run exists, is the time limit of the job.
 The figures must be measured again once Actions run.
 
 ## Budget
@@ -92,6 +93,8 @@ Where that text gives a minimum, a median and a maximum, the figure here is the 
   These cases use the figure of the push, because the median of the pull request runs does not show whether a run analyzed.
 - `package.json` is not in this repository yet, so the jobs of Module PR CI and Review skip the install and the npm checks.
   They will take longer once the module lands.
+- `Analyze (javascript-typescript)` of CodeQL skips its analysis while the repository has no JavaScript or TypeScript file, also where the event asks for an analysis.
+  It will take longer too once the module brings such files, so its 50 seconds and every sum that includes them are expected to rise.
 
 ## What does not count
 
