@@ -7,8 +7,9 @@
 # Ready does not dispatch this workflow.
 #
 # GitHub-hosted runners only. A new commit cancels the older run of the same
-# pull request. Every push has a concurrency group of its own, so it neither
-# waits nor is cancelled: the release pull request from develop to main is
+# pull request. Every push run has a concurrency group of its own (keyed by
+# its run ID, not by the commit), so it neither waits nor is cancelled, also
+# when develop and main get the same commit: the release pull request from develop to main is
 # opened with GITHUB_TOKEN; GitHub creates no pull_request_target run for it,
 # and its pull_request runs wait for the approval of a person. It therefore
 # takes its CodeQL checks from the push run on the develop commit. Select CodeQL scope
@@ -41,7 +42,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.event_name == 'push' && format('push-{0}', github.sha) || github.event.pull_request.number || inputs.pr_number || github.ref }}
+  group: codeql-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || github.event.pull_request.number || inputs.pr_number || github.ref }}
   cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
