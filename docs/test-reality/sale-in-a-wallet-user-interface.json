@@ -397,18 +397,21 @@
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "const matches = routes.filter(route => route?.active === true && route.blockchain === blockchain &&",
+            "const active = routes.filter(route => route?.active === true &&",
             "isAddress(route.deposit?.address) && getAddress(route.deposit.address) === clipboardAddress)",
-            "if (matches.length !== 1) throw new Error()",
+            "if (active.length === 0) fail('no active route with the copied address')",
+            "const matches = active.filter(route => Array.isArray(route.deposit.blockchains) && route.deposit.blockchains.includes(blockchain))",
+            "if (matches.length === 0) fail('chain not served')",
+            "if (matches.length > 1) fail('more than one active route with the copied address on this chain')",
             "const [route] = matches",
-            "if (typeof route.iban !== 'string' || compact(route.iban).toUpperCase() !== compact(iban).toUpperCase() ||",
-            "(route.currency ?? route.fiat)?.name !== 'EUR' || (route.fiat != null && route.fiat.name !== 'EUR')) throw new Error()",
+            "if (typeof route.iban !== 'string' || compact(route.iban).toUpperCase() !== compact(iban).toUpperCase()) fail('payout account differs')",
+            "if ((route.currency ?? route.fiat)?.name !== 'EUR' || (route.fiat != null && route.fiat.name !== 'EUR')) fail('currency is not EUR')",
             "const routeId = numberText(route.id)",
-            "if (typeof routeId !== 'string' || !/^[1-9]\\d*(?![\\s\\S])/.test(routeId)) throw new Error()",
+            "if (typeof routeId !== 'string' || !/^[1-9]\\d*(?![\\s\\S])/.test(routeId)) fail('route id unusable')",
             "state.evidence.sellRouteId = routeId",
             "state.evidence.apiDepositAddress = clipboardAddress"
           ],
-          "span": 10,
+          "span": 13,
           "style": {
             "kind": "abs",
             "backtick": true

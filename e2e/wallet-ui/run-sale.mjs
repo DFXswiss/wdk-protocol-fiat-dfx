@@ -2220,6 +2220,10 @@ async function sessionFor (seed, rpc) {
 
 async function bindDepositAddress (session, iban, clipboardAddress) {
   const blockchain = productionTarget() ? 'Polygon' : 'Sepolia'
+  const fail = reason => {
+    throw new CheckError('deposit-binding', `nothing sent: ${reason}`)
+  }
+  let routes
   try {
     const response = await fetch(`${apiOrigin()}/v1/sell`, {
       method: 'GET',
@@ -2228,21 +2232,24 @@ async function bindDepositAddress (session, iban, clipboardAddress) {
       signal: AbortSignal.timeout(30_000)
     })
     if (!response.ok) throw new Error()
-    const routes = parseNumbers(await readDfxText(response))
+    routes = parseNumbers(await readDfxText(response))
     if (!Array.isArray(routes)) throw new Error()
-    const matches = routes.filter(route => route?.active === true && route.blockchain === blockchain &&
-      isAddress(route.deposit?.address) && getAddress(route.deposit.address) === clipboardAddress)
-    if (matches.length !== 1) throw new Error()
-    const [route] = matches
-    if (typeof route.iban !== 'string' || compact(route.iban).toUpperCase() !== compact(iban).toUpperCase() ||
-      (route.currency ?? route.fiat)?.name !== 'EUR' || (route.fiat != null && route.fiat.name !== 'EUR')) throw new Error()
-    const routeId = numberText(route.id)
-    if (typeof routeId !== 'string' || !/^[1-9]\d*(?![\s\S])/.test(routeId)) throw new Error()
-    state.evidence.sellRouteId = routeId
-    state.evidence.apiDepositAddress = clipboardAddress
   } catch {
-    throw new CheckError('deposit-binding', 'nothing sent')
+    fail('sell route list not readable')
   }
+  const active = routes.filter(route => route?.active === true &&
+    isAddress(route.deposit?.address) && getAddress(route.deposit.address) === clipboardAddress)
+  if (active.length === 0) fail('no active route with the copied address')
+  const matches = active.filter(route => Array.isArray(route.deposit.blockchains) && route.deposit.blockchains.includes(blockchain))
+  if (matches.length === 0) fail('chain not served')
+  if (matches.length > 1) fail('more than one active route with the copied address on this chain')
+  const [route] = matches
+  if (typeof route.iban !== 'string' || compact(route.iban).toUpperCase() !== compact(iban).toUpperCase()) fail('payout account differs')
+  if ((route.currency ?? route.fiat)?.name !== 'EUR' || (route.fiat != null && route.fiat.name !== 'EUR')) fail('currency is not EUR')
+  const routeId = numberText(route.id)
+  if (typeof routeId !== 'string' || !/^[1-9]\d*(?![\s\S])/.test(routeId)) fail('route id unusable')
+  state.evidence.sellRouteId = routeId
+  state.evidence.apiDepositAddress = clipboardAddress
 }
 
 // The authenticated transaction list carries, for a sale, the bank remittance reference of the payout
