@@ -147,17 +147,25 @@ This restriction also applies to widget amounts.
 
 `fee` is **fiat**, from `fees.total` on buys and `feesTarget.total` on sells, scaled
 to the smallest fiat unit. It includes the provider's reported aggregate fee;
-`feeAmount` and `exchangeRate` are not used. `rate` is the effective **fiat per
-crypto** rate including fees, calculated from the unrounded decimal strings of
-the response amounts in display units: buy `amount / estimatedAmount`, sell
-`estimatedAmount / amount`. It is rounded once, half up to 18 significant digits,
-and returned as a string without an exponent. For example, buying 114.32 USDT for
-100 CHF gives `"0.874737578726382085"`. DFX's already rounded `rate` field is ignored.
-`isValid` is checked before inspecting amounts. For a valid quote, the fixed
-amount must match the request before the rate is calculated. A difference,
-including a zero fixed amount, raises `ProviderError(INTERNAL_SERVER_ERROR)`
-with the message `DFX quote amount does not match the request`. A nonpositive
-amount on the variable side also raises `ProviderError(INTERNAL_SERVER_ERROR)`.
+`feeAmount` and `exchangeRate` are not used.
+
+After checking `isValid`, the module compares the fixed amount in the response
+with the request. It accepts an exact match or DFX's display rounding. For
+crypto, DFX rounds down to five significant digits on sells and rounds half up
+to five significant digits on buys. For fiat with two decimal places, a buy
+may show exactly one cent less because DFX floors the result of floating-point
+division by 0.01. Fiat on sells and fiat with other decimal precisions must
+match exactly. Any other difference or a nonpositive fixed amount raises
+`ProviderError(INTERNAL_SERVER_ERROR)` with the message
+`DFX quote amount does not match the request`. A nonpositive variable amount
+also raises `ProviderError(INTERNAL_SERVER_ERROR)`.
+
+The quote returns the requested amount on the fixed side and the response
+amount on the variable side. `rate` divides these fiat and crypto amounts in
+display units to give the effective **fiat per crypto** rate including fees.
+It is rounded once, half up to 18 significant digits, and returned as a string
+without an exponent. For example, buying 114.32 USDT for 100 CHF gives
+`"0.874737578726382085"`. DFX's already rounded `rate` field is ignored.
 
 `buy` and `sell` do not request a quote or check provider amount limits. They
 validate inputs, resolve the pair for the direction, authenticate freshly and

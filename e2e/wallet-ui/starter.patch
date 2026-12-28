@@ -642,11 +642,16 @@ index 8dc267e..375061a 100644
      ? new BigNumber(amount).plus(new BigNumber(fee.fee).shiftedBy(-asset.getDecimals())).toFixed(asset.getDecimals())
      : amount;
  
-@@ -211,7 +218,7 @@ export default function SendReview() {
+@@ -211,7 +218,12 @@ export default function SendReview() {
        ) : null}
  
        <View style={{ marginTop: 'auto' }}>
 -        <Button label="Confirm" onPress={onConfirm} loading={isSending} disabled={isQuoting || isSending} />
++        {sendError ? (
++          <Text testID="send-error" variant="small" color="error">
++            {String(sendError).match(/\b(?:PAYMASTER_ERROR|BUNDLER_ERROR|USER_OPERATION_ERROR)\b/)?.[0] ?? 'Send failed'}
++          </Text>
++        ) : null}
 +        <Button testID="send-confirm" label="Confirm" onPress={onConfirm} loading={isSending} disabled={isQuoting || isSending} />
        </View>
      </Screen>

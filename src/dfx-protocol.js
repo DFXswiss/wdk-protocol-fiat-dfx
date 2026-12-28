@@ -9,7 +9,7 @@ import { ProviderErrorReason } from '@tetherto/wdk-wallet'
 import DfxClient from './dfx-client.js'
 import { normalizeSignature, recoverEvmAddress, safeMessageTypedData } from './signature.js'
 import { erc6492SafeSignature } from './safe.js'
-import { decimal, displayAmount, divideAmounts, minorUnits, positiveAmount, unexpected } from './amounts.js'
+import { decimal, displayAmount, divideAmounts, matchesQuoteAmount, minorUnits, positiveAmount, unexpected } from './amounts.js'
 import { numberText } from './json.js'
 import { BLOCKCHAINS, ERC6492_NETWORKS, EVM_BLOCKCHAINS, EVM_CHAIN_IDS, FAILED_STATES, FIAT_DECIMALS, INPUT_ERRORS, MAX_ASSET_DECIMALS, MAX_TIMEOUT_MS, NATIVE_DECIMALS, SIGN_IN_CHALLENGE, SIGN_IN_CHALLENGE_PREFIX } from './constants.js'
 
@@ -377,7 +377,8 @@ export default class DfxProtocol extends FiatProtocol {
    * Indicative, without a signature or reservation.
    *
    * @param {DfxBuyQuoteOptions} options - Purchase asset, currency and one amount in smallest units; optional config.network selects the network.
-   * @returns {Promise<FiatQuote>} Amounts and fees in smallest units; rate from response fiat/crypto display amounts including fees, rounded half up to 18 significant digits without exponent notation.
+   * @returns {Promise<FiatQuote>} Requested fixed amount, quoted variable amount and fee in smallest units.
+   * The rate divides fiat by crypto in display units including fees, rounded half up to 18 significant digits without exponent notation.
    * @throws {ValueError} If options or options.config is null, an array, a primitive or not a plain object.
    * @throws {ValueError} If the asset or network is unsupported for buying.
    * @throws {ValueError} If the asset spelling is ambiguous on a network.
@@ -446,7 +447,8 @@ export default class DfxProtocol extends FiatProtocol {
    * Indicative, without a signature or reservation.
    *
    * @param {DfxSellQuoteOptions} options - Sale asset, currency and one amount in smallest units; optional config.network selects the network.
-   * @returns {Promise<FiatQuote>} Amounts and fees in smallest units; rate from response fiat/crypto display amounts including fees, rounded half up to 18 significant digits without exponent notation.
+   * @returns {Promise<FiatQuote>} Requested fixed amount, quoted variable amount and fee in smallest units.
+   * The rate divides fiat by crypto in display units including fees, rounded half up to 18 significant digits without exponent notation.
    * @throws {ValueError} If options or options.config is null, an array, a primitive or not a plain object.
    * @throws {ValueError} If the asset or network is unsupported for selling.
    * @throws {ValueError} If the asset spelling is ambiguous on a network.
@@ -734,15 +736,19 @@ export default class DfxProtocol extends FiatProtocol {
     } catch (cause) {
       throw unexpected(mismatch, cause)
     }
-    if (!fixedAmount.eq(amount)) throw unexpected(mismatch)
     const buy = direction === 'buy'
-    const rate = divideAmounts(buy ? quote.amount : quote.estimatedAmount, buy ? quote.estimatedAmount : quote.amount)
-    const cryptoAmount = minorUnits(buy ? quote.estimatedAmount : quote.amount, assetDecimals(asset))
-    const fiatAmount = minorUnits(buy ? quote.amount : quote.estimatedAmount, fiatDecimals(currency))
+    const fixedFiat = buy === source
+    const decimals = fiatDecimals(currency)
+    if (!matchesQuoteAmount(amount, fixedAmount, source, fixedFiat ? decimals : undefined)) throw unexpected(mismatch)
+    // DFX converts the requested amount before rounding the fixed side for display.
+    const variable = source ? quote.estimatedAmount : quote.amount
+    const fiat = fixedFiat ? amount : variable
+    const crypto = fixedFiat ? variable : amount
+    const rate = divideAmounts(fiat, crypto)
     return {
-      cryptoAmount,
-      fiatAmount,
-      fee: minorUnits(buy ? quote.fees?.total : quote.feesTarget?.total, fiatDecimals(currency)),
+      cryptoAmount: minorUnits(crypto, assetDecimals(asset)),
+      fiatAmount: minorUnits(fiat, decimals),
+      fee: minorUnits(buy ? quote.fees?.total : quote.feesTarget?.total, decimals),
       rate
     }
   }

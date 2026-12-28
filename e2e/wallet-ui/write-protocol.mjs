@@ -170,6 +170,13 @@ function assertPass (record, mode, label) {
   if (record.walletInterface !== WALLET_INTERFACE) fail('identity', `${label} wallet interface does not match the patched starter`)
   if (record.maestroStepRetries !== 0) fail('maestro-retries', `${label} maestroStepRetries is not 0`)
   if (!Number.isSafeInteger(record.rpcReadRetries) || record.rpcReadRetries < 0) fail(label, 'rpcReadRetries is not a count')
+  if (!Number.isSafeInteger(record.backendReadRetries) || record.backendReadRetries < 0) fail(label, 'backendReadRetries is not a count')
+  if (mode !== 'rejected') {
+    for (const key of ['explorerReloads', 'bookingReloads']) {
+      if (!Number.isSafeInteger(record[key]) || record[key] < 0 || record[key] > 2) fail(label, `${key} is not a valid reload count`)
+    }
+  }
+  if (!Number.isSafeInteger(record.rpcReadRetries + record.backendReadRetries)) fail(label, 'read retry count is too large')
 }
 
 function recordedCommand (args, mode, amount, asset) {
@@ -373,7 +380,7 @@ function commonFields (record, label) {
     backendCommit: backendCommitStart,
     date: requireTime(record.date, label),
     stepRetries: record.maestroStepRetries,
-    readRetries: record.rpcReadRetries,
+    readRetries: record.rpcReadRetries + record.backendReadRetries,
     screenshots: record.screenshots
   }
 }
@@ -713,7 +720,10 @@ function shotMap (screenshots, expected, label) {
     if (typeof item.file !== 'string' || !FILE_NAME.test(item.file)) fail('screenshots', 'screenshot name is not a file name')
     if (typeof item.sha256 !== 'string' || !HEX_64.test(item.sha256)) fail('screenshots', 'screenshot hash is not hex')
     if (byName.has(item.file)) fail('screenshots', `duplicate screenshot ${item.file}`)
-    byName.set(item.file, item.sha256)
+    if (item.file.startsWith('booking-') !== Object.hasOwn(item, 'verifiedHashBox')) {
+      fail('screenshots', `${item.file} has missing or unexpected verifiedHashBox`)
+    }
+    byName.set(item.file, item)
   }
   const names = [...byName.keys()]
   if (names.length !== expected.length || expected.some(name => !byName.has(name))) {
@@ -758,8 +768,8 @@ function readShot (dir, name, expectedSha) {
 function assertShots (legs) {
   for (const leg of legs) {
     leg.shotNames = expectedShots(leg)
-    leg.shotHashes = shotMap(leg.screenshots, leg.shotNames, leg.label)
-    for (const name of leg.shotNames) readShot(leg.screenshotDir, name, leg.shotHashes.get(name))
+    leg.shotsByName = shotMap(leg.screenshots, leg.shotNames, leg.label)
+    for (const name of leg.shotNames) readShot(leg.screenshotDir, name, leg.shotsByName.get(name).sha256)
   }
 }
 
@@ -1009,7 +1019,7 @@ function ensureDir (path, track) {
 }
 
 // Every screenshot is scanned again here with the current ocr-allowlist.json before it is kept.
-async function copyShot (sourceDir, stageDir, destDir, name, expectedSha, values) {
+async function copyShot (sourceDir, stageDir, destDir, name, { sha256: expectedSha, verifiedHashBox }, values) {
   const source = shotPath(sourceDir, name)
   const staged = join(stageDir, name)
   const bytes = readNoFollow(source, 'screenshots', `${name} cannot be read`)
@@ -1033,7 +1043,7 @@ async function copyShot (sourceDir, stageDir, destDir, name, expectedSha, values
   } finally {
     if (fd !== undefined) closeSync(fd)
   }
-  await assertEvidenceImage(name, staged, values, scanEvidenceImage, message => fail('screenshots', message))
+  await assertEvidenceImage(name, staged, values, scanEvidenceImage, message => fail('screenshots', message), '', undefined, [], verifiedHashBox)
   const copied = readNoFollow(staged, 'output', `${name} copy cannot be read`)
   const digest = sha256(copied)
   if (digest !== expectedSha.toLowerCase()) fail('screenshots', `${name} copy hash does not match the record`)
@@ -1104,7 +1114,7 @@ async function writeOutputs (pairs, rejections, chain) {
     ensureDir(stageLeg)
     staged.push([stageLeg, join(headDir, leg.dirName)])
     for (const name of leg.shotNames) {
-      const copied = await copyShot(leg.screenshotDir, stageLeg, join(headDir, leg.dirName), name, leg.shotHashes.get(name), shotValues(leg))
+      const copied = await copyShot(leg.screenshotDir, stageLeg, join(headDir, leg.dirName), name, leg.shotsByName.get(name), shotValues(leg))
       const entry = { schritt: STEP_NAMES[name] ?? (name.startsWith('explorer-') ? 'explorer' : leg.kind === 'purchase' ? 'buchung-kauf' : 'buchung'), datei: copied.datei, sha256: copied.sha256 }
       if (leg.hash) entry.tx = leg.hash
       if (leg.kind === 'rejection') entry.ablehnung = leg.asset

@@ -6,8 +6,11 @@ import { createHash } from 'node:crypto'
 import { constants, mkdtempSync, rmSync } from 'node:fs'
 import { link, open, readFile, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
+import { crc32, inflateSync } from 'node:zlib'
 
 const MAX_RESPONSE_BYTES = 8 * 1024 * 1024
+export const MAX_HASH_BOX_WIDTH = 960
+export const MAX_HASH_BOX_HEIGHT = 64
 const NUMBER_TOKEN = /^[+-]?\p{Sc}?(?:\d+(?:[.,'’]\d+)*|[.,]\d+)(?:[eE][+-]?\d+)?[%\p{Sc}]?$/u
 const DATE_TOKEN = /^(?:\d{1,4}[-/.]\d{1,2}[-/.]\d{1,4})(?:[T ]\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i
 const TIME_TOKEN = /^\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:am|pm|z)?$/i
@@ -175,7 +178,90 @@ function showsPrivateValue (value, ocrText, compactOcr) {
   return ocrText.toUpperCase().split(/[\s\p{P}\p{S}]+/u).includes(compactValue)
 }
 
-export async function assertEvidenceImage (file, source, values, run, fail, iban = '', kind = screenshotKind(file), privateValues = []) {
+function paeth (left, above, diagonal) {
+  const p = left + above - diagonal
+  const dl = Math.abs(p - left)
+  const da = Math.abs(p - above)
+  const dd = Math.abs(p - diagonal)
+  if (dl <= da && dl <= dd) return left
+  return da <= dd ? above : diagonal
+}
+
+// Chromium writes non-interlaced RGB or RGBA. Decode the entire row before whitening
+// anything, since the next row's predictor depends on the original samples.
+function bookingPpm (png, box) {
+  const refuse = () => { throw new Error('Invalid booking PNG or verified hash box') }
+  if (!png.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) refuse()
+  const chunks = []
+  let width, height, channels
+  let ended = false
+  for (let offset = 8; offset < png.length;) {
+    const length = png.readUInt32BE(offset)
+    const type = png.toString('latin1', offset + 4, offset + 8)
+    const end = offset + 8 + length
+    if (end + 4 > png.length || crc32(png.subarray(offset + 4, end)) !== png.readUInt32BE(end)) refuse()
+    const data = png.subarray(offset + 8, end)
+    if (offset === 8) {
+      if (type !== 'IHDR' || length !== 13 || data[8] !== 8 || ![2, 6].includes(data[9]) ||
+          data[10] || data[11] || data[12]) refuse()
+      width = data.readUInt32BE(0)
+      height = data.readUInt32BE(4)
+      channels = data[9] === 2 ? 3 : 4
+      if (!width || !height || width * height > 16_000_000) refuse()
+    } else if (type === 'IDAT') {
+      chunks.push(data)
+    } else if (type === 'IEND') {
+      if (length || end + 4 !== png.length) refuse()
+      ended = true
+    } else if (!/^[a-z]/.test(type)) refuse()
+    offset = end + 4
+  }
+  if (!ended || !chunks.length || !box || Array.isArray(box)) refuse()
+  const { x, y, width: w, height: h } = box
+  if (![x, y, w, h].every(Number.isSafeInteger) || x < 0 || y < 0 ||
+      w < 1 || h < 1 || w > MAX_HASH_BOX_WIDTH || h > MAX_HASH_BOX_HEIGHT || x + w > width || y + h > height) refuse()
+  const stride = width * channels + 1
+  const size = stride * height
+  const raw = inflateSync(Buffer.concat(chunks), { maxOutputLength: size })
+  if (raw.length !== size) refuse()
+  const header = Buffer.from(`P6\n${width} ${height}\n255\n`)
+  const ppm = Buffer.alloc(header.length + width * height * 3)
+  header.copy(ppm)
+  let out = header.length
+  for (let row = 0; row < height; row++) {
+    const start = row * stride
+    const filter = raw[start]
+    if (filter > 4) refuse()
+    for (let i = start + 1; i < start + stride; i++) {
+      const col = i - start - 1
+      const left = col >= channels ? raw[i - channels] : 0
+      const above = row ? raw[i - stride] : 0
+      const diagonal = row && col >= channels ? raw[i - stride - channels] : 0
+      if (filter === 1) raw[i] += left
+      if (filter === 2) raw[i] += above
+      if (filter === 3) raw[i] += Math.floor((left + above) / 2)
+      if (filter === 4) raw[i] += paeth(left, above, diagonal)
+      if (col % channels === 3) continue
+      const pixel = Math.floor(col / channels)
+      ppm[out++] = row >= y && row < y + h && pixel >= x && pixel < x + w ? 255 : raw[i]
+    }
+  }
+  return ppm
+}
+
+async function bookingText (source, box, run) {
+  const stage = createEvidenceStage(dirname(source))
+  try {
+    const file = join(stage, 'booking.ppm')
+    const ppm = bookingPpm(await readFile(source), box)
+    await writeFile(file, ppm, { flag: 'wx', mode: 0o600 })
+    return await run('tesseract', [file, '-'])
+  } finally {
+    discardEvidenceStage(stage)
+  }
+}
+
+export async function assertEvidenceImage (file, source, values, run, fail, iban = '', kind = screenshotKind(file), privateValues = [], verifiedHashBox) {
   let words
   let ocr
   let barcode
@@ -197,7 +283,7 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
   const runValues = evidenceValues(values)
   const hexValues = values.filter(value => typeof value === 'string' && RUN_HEX_VALUE.test(value)).map(value => value.toLowerCase())
   const isRunValue = part => runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues)
-  const tokens = ocr.stdout.match(/\S+/gu) ?? []
+  let tokens = ocr.stdout.match(/\S+/gu) ?? []
   if (tokens.length === 0) fail(`${kind}: screenshot OCR returned no tokens`)
   const compactOcr = tokens.join('').replace(/[\p{P}\p{S}]/gu, '').toUpperCase()
   // Every kind, first: private values such as the bank reference of a fiat payout.
@@ -205,6 +291,23 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     if (typeof value !== 'string' || !showsPrivateValue(value, ocr.stdout, compactOcr)) continue
     const compactValue = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase()
     fail(`${kind}: refused private value with ${tokenClass(compactValue)} ${maskedShape(compactValue)}`)
+  }
+  // Every kind, the explorer included: the known payout IBAN by its last eight characters
+  // (the whole IBAN contains them).
+  for (const value of [iban].flat()) {
+    const tail = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase().slice(-8)
+    if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)} ${maskedShape(tail)}`)
+  }
+  if (verifiedHashBox !== undefined) {
+    if (kind !== 'booking' || screenshotKind(file) !== 'booking') fail(`${kind}: unexpected verified hash box`)
+    try {
+      ocr = await bookingText(source, verifiedHashBox, run)
+    } catch {
+      fail(`${kind}: invalid verified hash box, PNG or scanner failure`)
+    }
+    if (ocr.code !== 0) fail(`${kind}: screenshot scanners could not read the image`)
+    tokens = ocr.stdout.match(/\S+/gu) ?? []
+    if (!tokens.length) fail(`${kind}: screenshot OCR returned no tokens`)
   }
   const explorer = kind === 'explorer'
   const shortRunHex = new Set()
@@ -215,24 +318,18 @@ export async function assertEvidenceImage (file, source, values, run, fail, iban
     }
   }
   const isShortRunHex = token => !explorer && shortRunHex.has(canonicalShortHex(token))
-  // Digits with a listed lower-case unit are left out of the IBAN-shape join as well: IBANs are
-  // displayed in upper case, so they are no IBAN group (see DIGITS_WITH_UNIT), and glued to the next words they would look like a country code and check digits.
+  // A misread run address can resemble an IBAN, so check every token before allowing short hex.
+  // Lower-case units cannot be printed IBAN groups and can mimic check digits beside other words.
   if (!explorer) {
     const omitFromIbanCheck = part => !/^\d+$/.test(part) &&
       (DIGITS_WITH_UNIT.test(part) || runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))
-    const remaining = tokens.filter(token => !isShortRunHex(token)).map(token => token.replace(EVIDENCE_PARTS, part => {
+    const remaining = tokens.map(token => token.replace(EVIDENCE_PARTS, part => {
       if (omitFromIbanCheck(part)) return ''
       if (!TRUNCATION.test(part)) return part
       return part.split(TRUNCATION).map(piece => omitFromIbanCheck(piece) ? '' : piece).join('…')
     })).join('')
     const ibanShaped = IBAN_SHAPED.exec(remaining)
     if (ibanShaped) fail(`${kind}: IBAN-shaped text ${maskedShape(ibanShaped[0])}`)
-  }
-  // Every kind, the explorer included: the known payout IBAN by its last eight characters
-  // (the whole IBAN contains them).
-  for (const value of [iban].flat()) {
-    const tail = value.replace(/[\s\p{P}\p{S}]/gu, '').toUpperCase().slice(-8)
-    if (tail && compactOcr.includes(tail)) fail(`${kind}: refused OCR token with ${tokenClass(tail)} ${maskedShape(tail)}`)
   }
   const longDigitsAllowed = text => explorer || [...text.matchAll(LONG_DIGITS)]
     .every(([digits]) => runValues.has(digits) || matchesRunHex(digits, hexValues))
@@ -315,6 +412,8 @@ export async function captureEvidenceImage (file, kind, capture, values, iban, a
   }
 }
 
+export class InterruptedBodyError extends Error {}
+
 export async function readDfxText (response) {
   if (typeof response.body === 'function') {
     const headers = typeof response.headers === 'function' ? response.headers() : undefined
@@ -337,7 +436,9 @@ export async function readDfxText (response) {
   let text = ''
   try {
     while (true) {
-      const { done, value } = await reader.read()
+      const { done, value } = await reader.read().catch(cause => {
+        throw new InterruptedBodyError('DFX response body interrupted', { cause })
+      })
       if (done) return text + decoder.decode()
       bytes += value.byteLength
       if (bytes > MAX_RESPONSE_BYTES) {

@@ -5,11 +5,11 @@
     {
       "file": "e2e/wallet-ui/run-sale.mjs",
       "anchor": [
-        "response = await fetch(`${apiOrigin()}/v1/transaction`, {",
-        "headers: { authorization: `Bearer ${session}`, accept: 'application/json' },",
-        "redirect: 'error',",
-        "signal: AbortSignal.timeout(Math.min(remaining, 30_000))",
-        "})"
+        "const text = await backendText(`${apiOrigin()}/v1/transaction`, () => {",
+        "state.backendReads++",
+        "const token = state.sessionRenewed ? state.session : session",
+        "return { headers: { authorization: `Bearer ${token}`, accept: 'application/json' } }",
+        "}, {"
       ],
       "span": 5,
       "style": {
@@ -42,7 +42,7 @@
     {
       "file": "e2e/wallet-ui/run-sale.mjs",
       "anchor": [
-        ".registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon' })"
+        ".registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon', fetch: moduleFetch })"
       ],
       "span": 1,
       "style": {
@@ -96,7 +96,7 @@
       "component": "WDK starter wallet",
       "status": "fake — patched starter, not the released wallet",
       "statusKind": "fake",
-      "mechanism": "[ref 0] points Ethereum at @tetherto/wdk-wallet-evm instead of @tetherto/wdk-wallet-evm-7702-gasless. [ref 1] removes the Ethereum bundler and paymaster URLs. [ref 2] adds Sell. [ref 3] opens the sell page in a WebView and does not inject a provider. [ref 4] shows an Ethereum token fee in ETH and does not add it to the token total. [ref 5] adds the confirm test id on the send review button. [ref 6] adds Sell ETH. [ref 7] adds native POL on Polygon, sent by the gasless account as the value of a sponsored user operation.",
+      "mechanism": "[ref 0] points Ethereum at @tetherto/wdk-wallet-evm instead of @tetherto/wdk-wallet-evm-7702-gasless. [ref 1] removes the Ethereum bundler and paymaster URLs. [ref 2] adds Sell. [ref 3] opens the sell page in a WebView and does not inject a provider. [ref 4] shows an Ethereum token fee in ETH and does not add it to the token total. [ref 5] adds test ids for the send error and the confirmation button on the review screen. [ref 6] adds Sell ETH. [ref 7] adds native POL on Polygon, sent by the gasless account as the value of a sponsored user operation.",
       "insteadOf": "the unmodified released WDK starter wallet, with Ethereum on the gasless package",
       "doesNotProve": "A green run does not prove the sale in an unpatched or released wallet.",
       "refs": [
@@ -172,9 +172,14 @@
         {
           "file": "e2e/wallet-ui/starter.patch",
           "anchor": [
+            "+        {sendError ? (",
+            "+          <Text testID=\"send-error\" variant=\"small\" color=\"error\">",
+            "+            {String(sendError).match(/\\b(?:PAYMASTER_ERROR|BUNDLER_ERROR|USER_OPERATION_ERROR)\\b/)?.[0] ?? 'Send failed'}",
+            "+          </Text>",
+            "+        ) : null}",
             "+        <Button testID=\"send-confirm\" label=\"Confirm\" onPress={onConfirm} loading={isSending} disabled={isQuoting || isSending} />"
           ],
-          "span": 1,
+          "span": 6,
           "style": {
             "kind": "abs",
             "backtick": true
@@ -320,7 +325,7 @@
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            ".registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon' })"
+            ".registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon', fetch: moduleFetch })"
           ],
           "span": 1,
           "style": {
@@ -516,14 +521,14 @@
       "component": "DFX booking page in the screenshots",
       "status": "real — the DFX app's public transaction page, opened by uid without a session",
       "statusKind": "real",
-      "mechanism": "[ref 0] opens the app's transaction page by uid without a session, so the app loads DFX's public transaction payload, which carries no outputTxId for a non-crypto output. [ref 1] keeps outputTxId and outputTxUrl only in transaction rows whose output is Crypto and holds the bank reference of a fiat payout only for the screenshot checks, so no record or log line carries it. Before each booking screenshot [ref 2] fails the capture if the page text shows such a reference, and the scan of every screenshot refuses it with its masked shape [ref 3].",
+      "mechanism": "[ref 0] opens the app's transaction page by uid without a session, so the app loads DFX's public transaction payload, which carries no outputTxId for a non-crypto output. [ref 1] keeps outputTxId and outputTxUrl only in transaction rows whose output is Crypto and holds the bank reference of a fiat payout only for the screenshot checks, so no record or log line carries it. Before each booking screenshot [ref 2] fails the capture if the page text shows such a reference, and the scan of every original screenshot refuses it with its masked shape [ref 3]. Only the vocabulary, digit and IBAN-shape checks use a temporary copy with the exact hash element whitened. The barcode check uses the original screenshot.",
       "insteadOf": "the signed-in transaction page of the account holder, which on a completed sale prints the bank remittance reference of the payout",
       "doesNotProve": "A green run does not prove what the signed-in transaction page shows, and the protocol writer cannot repeat the reference check because no record holds the reference.",
       "refs": [
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "await read(() => page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?lang=en`))"
+            "await navigate(page, `${appOrigin()}/tx/${encodeURIComponent(String(uid))}?lang=en`, stop)"
           ],
           "span": 1,
           "style": {
@@ -573,7 +578,7 @@
       "component": "Bank transfer of the purchase",
       "status": "real — the account holder pays the purchase by bank transfer by hand while the runner waits",
       "statusKind": "real",
-      "mechanism": "[ref 0] saves the purchase's external ID in the account lock before starting the widget flow. After the widget passes the asset and network assertions in [ref 2] and the exact EUR payment amount assertion in [ref 3], [ref 4] announces the wait for the account holder's bank transfer. [ref 1] keeps the new purchase row whose externalTransactionId is the id of this run. The runner syncs the private pass record and publishes it before clearing the pending purchase from the lock [ref 5]. The widget can show the payment details before the amount assertion passes; the account holder transfers only after [ref 4]. Failures while the purchase is pending report that state and retain the account lock.",
+      "mechanism": "[ref 0] saves the purchase's external ID in the account lock before starting the widget flow. After the widget passes the asset and network assertions in [ref 2] and the exact EUR payment amount assertion in [ref 3], [ref 4] announces the wait for the account holder's bank transfer. [ref 1] selects the purchase by this run’s externalTransactionId. The runner waits for an unassigned ID and checks the matched row’s id, uid and available order fields on each poll. The runner syncs the private pass record and publishes it before clearing the pending purchase from the lock [ref 5]. The widget can show the payment details before the amount assertion passes; the account holder transfers only after [ref 4]. Failures while the purchase is pending report that state and retain the account lock.",
       "insteadOf": "the wallet user's own bank transfer",
       "doesNotProve": "A green run does not prove that the purchase works with another bank, amount or transfer type than the one the account holder used.",
       "refs": [
@@ -596,7 +601,7 @@
         {
           "file": "e2e/wallet-ui/run-sale.mjs",
           "anchor": [
-            "const ours = fresh.filter(row => row.externalTransactionId === externalId)"
+            "const ours = rows.filter(row => row.externalTransactionId === externalId)"
           ],
           "span": 1,
           "style": {

@@ -13,6 +13,11 @@ appId: io.tether.wdk.starter.reactnative
     retryTapIfNoChange: false
 - extendedWaitUntil:
     visible:
-      id: "send-success-hash"
+      id: "send-success-hash|send-error"
     timeout: 180000
-- takeScreenshot: send-success
+- runFlow:
+    when:
+      visible:
+        id: "send-success-hash"
+    commands:
+      - takeScreenshot: send-success

@@ -10,7 +10,7 @@
 // Without --send, only the preflight runs and the app is not driven.
 import { execFileSync, spawn } from 'node:child_process'
 import { createHash, randomBytes, randomInt } from 'node:crypto'
-import { closeSync, constants, copyFileSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync } from 'node:fs'
+import { closeSync, constants, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, unlinkSync, writeFileSync } from 'node:fs'
 import { open, readFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
@@ -20,15 +20,17 @@ import { stripVTControlCharacters } from 'node:util'
 import DfxProtocol from '@dfx.swiss/wdk-protocol-fiat-dfx'
 import WDK from '@tetherto/wdk'
 import WalletManagerEvm from '@tetherto/wdk-wallet-evm'
-import { Contract, Interface, JsonRpcProvider, ZeroAddress, getAddress, id, isAddress, parseUnits } from 'ethers'
+import { Contract, Interface, JsonRpcProvider, ZeroAddress, getAddress, id, isAddress, parseUnits, toQuantity } from 'ethers'
 import { chromium } from 'playwright'
 import { FAILED_STATES } from '../../src/constants.js'
 import { numberText, parseNumbers } from '../../src/json.js'
 import { acquireAccountLock, acquireSimulatorLock, AccountLockError, parseUserOperationCount, trackSend } from '../account-lock.mjs'
 import {
-  amountRenderings, assertEvidenceImage, isAllowedAddress, isTransactionHash, operationStart, postJsonRpc, readAllowedAddresses,
+  amountRenderings, assertEvidenceImage, isAllowedAddress, isTransactionHash, MAX_HASH_BOX_HEIGHT, MAX_HASH_BOX_WIDTH,
+  operationStart, postJsonRpc, readAllowedAddresses,
   readDfxJson, readDfxText, readPrivateBytes, shortenedTx, stopEvidenceScans
 } from '../dfx-live-io.mjs'
+import { CheckError, NotRunError, ReadDeadlineError, isLagging, readBeforeDeadline, retryRead as repeatRead } from '../read-retry.mjs'
 
 const repoRoot = fileURLToPath(new URL('../..', import.meta.url))
 const flowDir = fileURLToPath(new URL('./flow', import.meta.url))
@@ -58,6 +60,8 @@ const USDT = getAddress('0xaa8e23fb1079ea71e0a56f48a2aa51851d8433d0')
 const PRODUCTION_USDT = getAddress('0xc2132D05D31c914a87C6611C10748AEb04B58e8F')
 // EntryPoint v0.8, the default of the Polygon account in @tetherto/wdk-wallet-evm-7702-gasless 1.0.0-beta.5.
 const ENTRY_POINT = getAddress('0x4337084D9E255Ff0702461CF8895CE9E3b5Ff108')
+// EIP-7702 delegation designator and the starter's Simple7702Account implementation.
+const POLYGON_DELEGATION = '0xef0100e6cae83bde06e4c305530e199d7217f42808555b'
 const USER_OP_EVENT_ABI = 'event UserOperationEvent(bytes32 indexed userOpHash, address indexed sender, address indexed paymaster, uint256 nonce, bool success, uint256 actualGasCost, uint256 actualGasUsed)'
 const BEFORE_EXECUTION_TOPIC = id('BeforeExecution()')
 const USDT_AMOUNT = 1000000n
@@ -111,6 +115,8 @@ const FLOW_SHOTS = ['sell-widget-open.png', 'send-review.png', 'send-success.png
 const REJECT_FLOW_SHOTS = ['sell-widget-open.png', 'send-review.png', 'send-rejected.png']
 const BUY_FLOW_SHOTS = ['buy-widget-open.png']
 const HELPER_TIMEOUT = 60_000
+const PROOF_READ_TIMEOUT = 5 * 60_000
+const POST_BOOKING_ALLOWANCE = 30 * 60_000
 const FLOW_TIMEOUTS = {
   'buy-1-widget.yaml': 450_000,
   'sell-1-widget.yaml': 720_000,
@@ -126,7 +132,7 @@ const SALE_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
   'account', 'depositAddress', 'apiDepositAddress', 'sellRouteId', 'ibanCountryAndClearing', 'asset', 'mode', 'hash', 'block', 'gasUsed', 'fee',
-  'balances', 'walletConfirmations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
+  'balances', 'walletConfirmations', 'backend', 'moduleStatus', 'backendReads', 'backendReadRetries', 'rpcReadRetries', 'explorerReloads', 'bookingReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
 const PRODUCTION_RECORD_FIELDS = [
@@ -134,7 +140,7 @@ const PRODUCTION_RECORD_FIELDS = [
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
   'account', 'depositAddress', 'apiDepositAddress', 'sellRouteId', 'ibanCountryAndClearing', 'asset', 'mode',
   'userOperationHash', 'hash', 'block', 'paymaster', 'actualGasCost', 'actualGasUsed', 'feePaidBy', 'bundlerHost', 'polBalance',
-  'balances', 'walletConfirmations', 'userOperations', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
+  'balances', 'walletConfirmations', 'userOperations', 'backend', 'moduleStatus', 'backendReads', 'backendReadRetries', 'rpcReadRetries', 'explorerReloads', 'bookingReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
 const PURCHASE_RECORD_FIELDS = [
@@ -142,7 +148,7 @@ const PURCHASE_RECORD_FIELDS = [
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
   'account', 'ibanCountryAndClearing', 'asset', 'mode', 'fiatCents', 'externalTransactionId', 'quote',
   'hash', 'block', 'payoutFrom', 'value', 'balances', 'backend', 'moduleStatus', 'humanStep', 'waitedSeconds',
-  'backendReads', 'rpcReadRetries', 'explorerReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
+  'backendReads', 'backendReadRetries', 'rpcReadRetries', 'explorerReloads', 'bookingReloads', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'baselineSource', 'screenshots'
 ]
 // Purchase fields that a read-only rehearsal can fill, plus the fields a later sale rehearsal reuses.
@@ -150,7 +156,7 @@ const REHEARSAL_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'backendCommitStart', 'backendCommitEnd',
   'account', 'ibanCountryAndClearing', 'asset', 'mode', 'fiatCents', 'externalTransactionId',
   'hash', 'block', 'payoutFrom', 'value', 'balances', 'backend', 'moduleStatus',
-  'backendReads', 'rpcReadRetries', 'explorerReloads',
+  'backendReads', 'backendReadRetries', 'rpcReadRetries', 'explorerReloads', 'bookingReloads',
   'rehearsal', 'rehearsedTransaction', 'notRehearsed', 'baselineSource',
   'screenshots'
 ]
@@ -159,7 +165,7 @@ const SALE_REHEARSAL_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'backendCommitStart', 'backendCommitEnd',
   'account', 'depositAddress', 'ibanCountryAndClearing', 'asset', 'mode',
   'userOperationHash', 'hash', 'block', 'paymaster', 'actualGasCost', 'actualGasUsed', 'feePaidBy', 'bundlerHost',
-  'balances', 'backend', 'moduleStatus', 'backendReads', 'rpcReadRetries', 'explorerReloads',
+  'balances', 'backend', 'moduleStatus', 'backendReads', 'backendReadRetries', 'rpcReadRetries', 'explorerReloads', 'bookingReloads',
   'rehearsal', 'rehearsedTransaction', 'notRehearsed', 'amountSource', 'baselineSource',
   'screenshots'
 ]
@@ -172,6 +178,7 @@ const SALE_NOT_REHEARSED = [
   'preflight-balance',
   'sell-quote',
   'bundler-entry-points',
+  'gas-sponsorship',
   'wallet-lock',
   'clipboard',
   'deposit-binding',
@@ -188,13 +195,12 @@ const REJECT_RECORD_FIELDS = [
   'date', 'moduleHead', 'dirty', 'starterCommit', 'patchSha256', 'mainJsbundleSha256',
   'maestroVersion', 'simulatorRuntime', 'walletInterface', 'backendCommitStart', 'backendCommitEnd',
   'account', 'depositAddress', 'apiDepositAddress', 'sellRouteId', 'ibanCountryAndClearing', 'asset', 'mode', 'observation', 'nonce',
-  'balances', 'walletConfirmations', 'backend', 'backendReads', 'rpcReadRetries', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
+  'balances', 'walletConfirmations', 'backend', 'backendReads', 'backendReadRetries', 'rpcReadRetries', 'maestroStepRetries', 'clipboardCleared', 'walletStateCleared',
   'screenshots'
 ]
 const REJECT_ABSENT = ['hash', 'block', 'gasUsed', 'fee', 'moduleStatus', 'explorerReloads']
 
 class UsageError extends Error {}
-class NotRunError extends Error {}
 
 function assertModuleCopy () {
   const mismatch = () => new NotRunError('not run: installed module differs from the working tree; run npm ci in e2e')
@@ -240,13 +246,6 @@ function assertModuleCopy () {
     throw mismatch()
   }
 }
-class CheckError extends Error {
-  constructor (failedCheck, message, failedStep) {
-    super(message)
-    this.failedCheck = failedCheck
-    this.failedStep = failedStep
-  }
-}
 
 const state = {
   clipboard: false,
@@ -262,8 +261,14 @@ const state = {
   options: null,
   recordWritten: false,
   backendReads: 0,
+  backendReadRetries: 0,
+  proofStarted: false,
+  sessionRenewed: false,
+  openSession: null,
+  moduleRead: null,
   rpcReadRetries: 0,
   explorerReloads: 0,
+  bookingReloads: 0,
   browser: null,
   fiat: null,
   session: '',
@@ -276,16 +281,20 @@ const state = {
   children: new Set(),
   runDeadline: Infinity,
   interrupted: false,
+  captureWait: new AbortController(),
   signalExitCode: null,
   signalPromise: null,
   forceExitPromise: null,
   recordPromise: null,
+  failurePromise: null,
   failedStep: undefined,
   screenshots: [],
   shotDir: '',
   shotSources: new Map(),
   flowOutputs: [],
-  copiedShots: [],
+  copiedShots: new Set(),
+  scannedShots: new Map(),
+  refusedShots: new Set(),
   evidence: {},
   secrets: [],
   ibanPatterns: [],
@@ -358,7 +367,7 @@ function assertTrackedInputs (head) {
   }
   const inputs = new Set([
     'e2e/wallet-ui/run-sale.mjs', 'e2e/wallet-ui/write-protocol.mjs', 'e2e/wallet-ui/build.sh',
-    'e2e/wallet-ui/starter.patch', 'e2e/account-lock.mjs', 'e2e/dfx-live-io.mjs',
+    'e2e/wallet-ui/starter.patch', 'e2e/account-lock.mjs', 'e2e/dfx-live-io.mjs', 'e2e/read-retry.mjs',
     'e2e/wallet-ui/ocr-allowlist.json', 'e2e/package.json', 'e2e/package-lock.json',
     ...git(['ls-tree', '-r', '--name-only', '-z', head, '--', 'e2e/wallet-ui/flow']).split('\0').filter(Boolean),
     ...flowEntries
@@ -769,39 +778,24 @@ function releaseSimulatorLock () {
   lock.release()
 }
 
-function isLagging (error) {
-  const pending = [error]
-  const seen = new Set()
-  while (pending.length) {
-    const item = pending.pop()
-    if (!item || typeof item !== 'object' || seen.has(item)) continue
-    seen.add(item)
-    if (item.code === -32001 || (typeof item.message === 'string' && /(?:block|header) not found/i.test(item.message))) return true
-    pending.push(item.error, item.info, item.cause)
-  }
-  return false
+function proofDeadline () {
+  return Math.min(state.runDeadline, Date.now() + PROOF_READ_TIMEOUT)
 }
 
-async function readBeforeDeadline (deadline, read) {
-  const remaining = deadline - Date.now()
-  if (remaining <= 0) throw new Error('RPC read deadline reached')
-  const signal = AbortSignal.timeout(remaining)
-  let onAbort
-  const timeout = new Promise((resolve, reject) => {
-    onAbort = () => reject(signal.reason)
-    signal.addEventListener('abort', onAbort, { once: true })
+function retryRead (read, options) {
+  const counter = options.rpc ? 'rpcReadRetries' : 'backendReadRetries'
+  return repeatRead(read, {
+    ...options,
+    deadline: Math.min(options.deadline ?? proofDeadline(), state.runDeadline),
+    onRetry: () => { state[counter]++ },
+    noteError: error => send.noteError(error),
+    renew: state.sessionRenewed ? undefined : options.renew
   })
-  try {
-    const result = await Promise.race([read(), timeout])
-    if (Date.now() >= deadline) throw new Error('RPC read deadline reached')
-    return result
-  } finally {
-    signal.removeEventListener('abort', onAbort)
-  }
 }
 
-async function readAtBlock (blockNumber, read) {
+async function readAtBlock (blockNumber, read, check, message = 'balance read failed') {
   if (!Number.isSafeInteger(blockNumber) || blockNumber < 0) throw new Error('A fixed block number is required')
+  if (state.proofStarted) return retryRead(read, { rpc: true, check, message })
   const deadline = Date.now() + 60_000
   while (true) {
     try {
@@ -932,25 +926,53 @@ function installedBundleSha (udid) {
   }
 }
 
+function httpFailure (status) {
+  const error = new Error('HTTP read failed')
+  error.status = status
+  return error
+}
+
+// Complete the bounded body inside the attempt. Parsing and business checks stay outside it.
+async function backendText (url, options, { timeout = 30_000, ...step }) {
+  return retryRead(async stop => {
+    const signal = AbortSignal.timeout(Math.min(timeout, Math.max(1, stop - Date.now())))
+    const response = await fetch(url, { ...options(), redirect: 'error', signal })
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {})
+      throw httpFailure(response.status)
+    }
+    return readDfxText(response)
+  }, step)
+}
+
 async function readVersion (preflight) {
   const fail = message => {
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new CheckError('backend-commit', message)
   }
-  let response
-  try {
-    response = await fetch(`${apiOrigin()}/version`, { redirect: 'error', signal: AbortSignal.timeout(20_000) })
-  } catch (error) {
-    send.noteError(error)
-    fail('version unreachable')
-  }
-  if (!response.ok) fail(`version returned HTTP ${response.status}`)
   let body
   try {
-    body = await readDfxJson(response)
+    if (preflight || !state.proofStarted) {
+      const response = await fetch(`${apiOrigin()}/version`, { redirect: 'error', signal: AbortSignal.timeout(20_000) })
+      if (!response.ok) fail(`version returned HTTP ${response.status}`)
+      body = await readDfxJson(response)
+    } else {
+      let authenticated = state.sessionRenewed
+      const options = () => authenticated ? { headers: { authorization: `Bearer ${state.session}` } } : {}
+      body = JSON.parse(await backendText(`${apiOrigin()}/version`, options, {
+        check: 'backend-commit',
+        message: 'version unreachable',
+        timeout: 20_000,
+        renew: async stop => {
+          await renewSession(stop)
+          authenticated = true
+        }
+      }))
+    }
   } catch (error) {
+    if (error instanceof CheckError || error instanceof NotRunError) throw error
     send.noteError(error)
-    fail('version returned no JSON')
+    fail(error instanceof SyntaxError || error?.cause instanceof SyntaxError ? 'version returned no JSON' : 'version unreachable')
   }
   if (body?.upstreams !== undefined) {
     const backend = body.upstreams && typeof body.upstreams === 'object' && !Array.isArray(body.upstreams)
@@ -977,7 +999,7 @@ async function deriveAccount (seed, rpc) {
   }
 }
 
-function readPolygonBundler () {
+function polygonEndpoint (service) {
   const envPath = fileURLToPath(new URL('./.starter/.env', import.meta.url))
   let text
   try {
@@ -985,28 +1007,32 @@ function readPolygonBundler () {
   } catch {
     throw new NotRunError('not run: starter .env cannot be read')
   }
-  const prefix = 'EXPO_PUBLIC_EVM_POLYGON_BUNDLER_URL='
+  const prefix = `EXPO_PUBLIC_EVM_POLYGON_${service.toUpperCase()}_URL=`
   let found = null
   for (const rawLine of text.split('\n')) {
     const line = rawLine.replace(/\r$/, '')
     if (!line.startsWith(prefix)) continue
-    if (found !== null) throw new NotRunError('not run: starter .env has more than one polygon bundler url')
+    if (found !== null) throw new NotRunError(`not run: starter .env has more than one polygon ${service} url`)
     found = line.slice(prefix.length).trim()
   }
-  if (!found) throw new NotRunError('not run: starter .env has no polygon bundler url')
+  if (!found) throw new NotRunError(`not run: starter .env has no polygon ${service} url`)
   let parsed
   try {
     parsed = new URL(found)
   } catch {
-    throw new NotRunError('not run: polygon bundler url is not a url')
+    throw new NotRunError(`not run: polygon ${service} url is not a url`)
   }
   if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
-    throw new NotRunError('not run: polygon bundler url must use HTTP or HTTPS')
+    throw new NotRunError(`not run: polygon ${service} url must use HTTP or HTTPS`)
   }
-  if (!parsed.host) throw new NotRunError('not run: polygon bundler url has no host')
+  if (!parsed.host) throw new NotRunError(`not run: polygon ${service} url has no host`)
   rememberSecret(found)
-  state.bundlerUrl = found
-  return parsed.host
+  return found
+}
+
+function readPolygonBundler () {
+  state.bundlerUrl = polygonEndpoint('bundler')
+  return new URL(state.bundlerUrl).host
 }
 
 async function assertPolygonBundlerAnswers () {
@@ -1024,6 +1050,73 @@ async function assertPolygonBundlerAnswers () {
   const wanted = ENTRY_POINT.toLowerCase()
   const listed = body.result.some(item => typeof item === 'string' && item.trim().toLowerCase() === wanted)
   if (!listed) throw new NotRunError('not run: Polygon bundler does not answer')
+}
+
+function sponsorshipRefusal (error) {
+  const amounts = /^Insufficient Pimlico balance for sponsorship, please (?:refill|top up) - Balance required: (\d{1,12}(?:\.\d{1,18})?) USD, Balance available: (\d{1,12}(?:\.\d{1,18})?) USD$/
+  const balance = error.code === -32603 && amounts.exec(error.message)
+  if (!balance) return new NotRunError('not run: the paymaster refuses to sponsor this sale')
+  return new NotRunError(`not run: the gas sponsorship balance is too low (required ${balance[1]} USD, available ${balance[2]} USD)`)
+}
+
+async function assertGasSponsorship (account, asset, amount, provider) {
+  const unavailable = new NotRunError('not run: the paymaster did not answer')
+  const paymasterUrl = polygonEndpoint('paymaster')
+  let body
+  try {
+    const code = await provider.getCode(account)
+    if (code !== '0x' && code.toLowerCase() !== POLYGON_DELEGATION) {
+      throw new NotRunError('not run: Polygon account has a different delegation')
+    }
+    const entryPoint = new Contract(ENTRY_POINT, ENTRY_POINT_NONCE_ABI, provider)
+    const nonce = await entryPoint.getNonce(account, 0)
+    const prices = await postJsonRpc(state.bundlerUrl, {
+      jsonrpc: '2.0', id: 1, method: 'pimlico_getUserOperationGasPrice', params: []
+    }, { timeout: 30_000 })
+    const fees = prices?.result?.fast
+    if (prices?.jsonrpc !== '2.0' || prices.id !== 1 || prices.error || !fees ||
+        ![fees.maxFeePerGas, fees.maxPriorityFeePerGas].every(value => typeof value === 'string' && /^0x[0-9a-f]{1,64}$/i.test(value)) ||
+        BigInt(fees.maxFeePerGas) === 0n || BigInt(fees.maxPriorityFeePerGas) > BigInt(fees.maxFeePerGas)) throw unavailable
+
+    // The deposit address is unknown. A zero-value self-transfer also works before the purchase pays out.
+    const execute = new Interface(['function execute(address dest, uint256 value, bytes data)'])
+    const token = new Interface(['function transfer(address to, uint256 amount)'])
+    const callData = asset.token === null
+      ? execute.encodeFunctionData('execute', [account, amount, '0x'])
+      : execute.encodeFunctionData('execute', [asset.token, 0n, token.encodeFunctionData('transfer', [account, amount])])
+    // Deliberately budget above the wallet's estimate so a marginal sponsorship balance fails before confirmation.
+    const operation = {
+      sender: account,
+      nonce: toQuantity(nonce),
+      callData,
+      callGasLimit: toQuantity(300_000),
+      verificationGasLimit: toQuantity(300_000),
+      preVerificationGas: toQuantity(225_000),
+      maxFeePerGas: fees.maxFeePerGas,
+      maxPriorityFeePerGas: fees.maxPriorityFeePerGas,
+      signature: '0x'
+    }
+    body = await postJsonRpc(paymasterUrl, {
+      jsonrpc: '2.0', id: 1, method: 'pm_getPaymasterData', params: [operation, ENTRY_POINT, toQuantity(PRODUCTION_CHAIN_ID), {}]
+    }, { timeout: 30_000 })
+  } catch (error) {
+    if (error instanceof NotRunError) throw error
+    throw unavailable
+  }
+  if (body?.jsonrpc !== '2.0' || body.id !== 1 || Array.isArray(body)) throw unavailable
+  if (body.error) {
+    if ('result' in body || !Number.isInteger(body.error.code) || typeof body.error.message !== 'string') throw unavailable
+    throw sponsorshipRefusal(body.error)
+  }
+  const data = body.result
+  if (typeof data?.paymaster !== 'string' || !isAddress(data.paymaster) || getAddress(data.paymaster) === ZeroAddress ||
+      typeof data.paymasterData !== 'string' || !/^0x(?:[\da-f]{2})+$/i.test(data.paymasterData)) throw unavailable
+  for (const field of ['paymasterVerificationGasLimit', 'paymasterPostOpGasLimit']) {
+    if (!Object.hasOwn(data, field)) continue
+    const limit = data[field]
+    if (typeof limit !== 'string' || !/^0x(?:0|[1-9a-fA-F][0-9a-fA-F]{0,63})$/.test(limit) ||
+        (field === 'paymasterVerificationGasLimit' && limit === '0x0')) throw unavailable
+  }
 }
 
 async function readActiveIban (session) {
@@ -1053,10 +1146,107 @@ async function readActiveIban (session) {
   return iban
 }
 
+// The module maps several statuses to INTERNAL_SERVER_ERROR, and even an oversized
+// body to NETWORK_ERROR. Classify the original HTTP read before that mapping.
+async function moduleFetch (url, options) {
+  const step = state.moduleRead
+  if (!step) return fetch(url, options)
+  const signIn = state.proofStarted && options.method === 'POST' && url === `${apiOrigin()}/v1/auth`
+  if (options.method !== 'GET' && !signIn) {
+    return fetch(url, { ...options, signal: AbortSignal.any([options.signal, step.signal]) })
+  }
+  try {
+    const authorization = options.headers?.Authorization
+    if (authorization && new URL(url).origin !== apiOrigin()) throw new CheckError(step.check, step.message)
+    if (step.renewing && authorization) {
+      // The detail client exposes its renewed session only on its next authenticated request.
+      if (!/^Bearer \S+$/.test(authorization)) throw new CheckError(step.check, step.message)
+      state.session = authorization.slice(7)
+      rememberSecret(state.session)
+      step.renewing = false
+      state.backendReadRetries++
+    }
+    return await retryRead(async stop => {
+      const timeout = AbortSignal.timeout(Math.max(1, Math.min(30_000, stop - Date.now())))
+      const signal = AbortSignal.any([timeout, step.signal])
+      const headers = authorization && state.sessionRenewed
+        ? { ...options.headers, Authorization: `Bearer ${state.session}` }
+        : options.headers
+      const response = await fetch(url, { ...options, headers, signal })
+      if (response.redirected || (response.url && new URL(response.url).origin !== new URL(url).origin)) {
+        throw new CheckError(step.check, step.message)
+      }
+      const expiredToken = response.status === 401 && authorization && !state.sessionRenewed
+      if (!response.ok && !expiredToken) {
+        await response.body?.cancel().catch(() => {})
+        throw httpFailure(response.status)
+      }
+      // The client must still see the original status, URL and bytes.
+      try {
+        await readDfxText(response.clone())
+      } catch (error) {
+        response.body?.cancel().catch(() => {})
+        throw error
+      }
+      if (expiredToken) {
+        // getTransactionDetail renews its private token and repeats this GET itself.
+        state.sessionRenewed = true
+        step.renewing = true
+      }
+      return response
+    }, step)
+  } catch (error) {
+    step.failure ??= error
+    throw error
+  }
+}
+
+// The only repeatable POST exchanges a signed challenge for a session. It creates no order.
+async function moduleRead (read, check, message, deadline = proofDeadline()) {
+  if (!state.proofStarted) return read()
+  const controller = new AbortController()
+  const step = { check, message, start: state.backendReadRetries, deadline: Math.min(deadline, state.runDeadline), signal: controller.signal }
+  state.moduleRead = step
+  try {
+    return await readBeforeDeadline(step.deadline, read)
+  } catch (error) {
+    send.noteError(error)
+    if (step.failure instanceof CheckError) throw step.failure
+    if (Date.now() >= step.deadline) throw new CheckError(check, `${message} after ${state.backendReadRetries - step.start} repeated reads`)
+    throw new CheckError(check, message)
+  } finally {
+    // The module can read the asset and currency catalogs concurrently.
+    controller.abort()
+    state.moduleRead = null
+  }
+}
+
+async function openSession (signIn, target, deadline) {
+  state.openSession = signIn
+  const { sellUrl, buyUrl } = await moduleRead(signIn, 'backend-auth', `${target} sign-in failed`, deadline)
+  const url = sellUrl ?? buyUrl
+  rememberSecret(url)
+  let session
+  try {
+    session = new URL(url).searchParams.get('session')
+  } catch {
+    session = null
+  }
+  if (!session) throw new CheckError('backend-auth', `${target} sign-in returned no session`)
+  rememberSecret(session)
+  state.session = session
+  return session
+}
+
+async function renewSession (deadline) {
+  state.sessionRenewed = true
+  await openSession(state.openSession, productionTarget() ? 'production' : 'sandbox', deadline)
+}
+
 function productionWdk (seed, rpc) {
   return new WDK(seed)
     .registerWallet('polygon', WalletManagerEvm, { provider: rpc })
-    .registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon' })
+    .registerProtocol('polygon', 'dfx', DfxProtocol, { environment: 'production', network: 'polygon', fetch: moduleFetch })
 }
 
 async function productionQuoteAndIban (seed, rpc, amountBase, asset) {
@@ -1082,7 +1272,8 @@ async function productionQuoteAndIban (seed, rpc, amountBase, asset) {
     }
     let sellUrl
     try {
-      ;({ sellUrl } = await fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount: amountBase }))
+      state.openSession = () => fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount: amountBase })
+      sellUrl = (await state.openSession()).sellUrl
     } catch {
       throw new NotRunError('not run: production sign-in failed')
     }
@@ -1341,8 +1532,13 @@ async function preflight (options) {
   const asset = lookupAsset(options.asset)
   if (productionTarget(options)) {
     const production = PRODUCTION_ASSETS[options.asset]
+    // A purchase has no asset balance requirement. The sale and its rejection share the same gate.
+    const held = production.token === null ? ethBalance : usdtBalance
+    if (!options.buy && held < options.amountBase) throw new NotRunError(`not run: account has less ${production.symbol} than --amount`)
+    const bundlerHost = readPolygonBundler()
+    await assertPolygonBundlerAnswers()
+    await assertGasSponsorship(account, production, options.buy ? 0n : options.amountBase, provider)
     if (options.buy) {
-      readPolygonBundler()
       const purchase = await purchaseQuoteAndBaseline(seed, options.rpc, options.fiatCents, production)
       rememberIban(purchase.iban)
       state.saleIban = purchase.iban
@@ -1351,14 +1547,9 @@ async function preflight (options) {
         polBalance: ethBalance, usdtBalance, activeIban: purchase.iban, quote: purchase.quote, buyBaseline: purchase.buyBaseline
       }
     }
-    // The sale and its rejection need the same balance; the paymaster pays the gas, so POL needs no reserve.
-    const held = production.token === null ? ethBalance : usdtBalance
-    if (held < options.amountBase) throw new NotRunError(`not run: account has less ${production.symbol} than --amount`)
     const activeIban = await productionQuoteAndIban(seed, options.rpc, options.amountBase, production)
     rememberIban(activeIban)
     state.saleIban = activeIban
-    const bundlerHost = readPolygonBundler()
-    await assertPolygonBundlerAnswers()
     return {
       seed, moduleHead, build, maestroVersion, simulatorRuntime, backendCommitStart, account, provider, usdt,
       polBalance: ethBalance, activeIban, bundlerHost
@@ -1420,7 +1611,7 @@ function saleAmountValues () {
   return text === null ? [] : amountRenderings(text, decimals)
 }
 
-async function assertShotRedacted (file, source, deadline = state.runDeadline) {
+async function assertShotRedacted (file, source, deadline = state.runDeadline, verifiedHashBox) {
   const { account, hash, userOperationHash, depositAddress, payoutFrom, paymaster, externalTransactionId, asset, backend } = state.evidence
   const contract = asset === 'USDT' ? (productionTarget() ? PRODUCTION_USDT : USDT) : undefined
   const values = [account, hash, userOperationHash, depositAddress, payoutFrom, paymaster, externalTransactionId, asset, contract,
@@ -1430,13 +1621,15 @@ async function assertShotRedacted (file, source, deadline = state.runDeadline) {
     return runCapture(command, args, 'ignore', { deadline })
   }
   await assertEvidenceImage(file, source, values, scan, message => { throw new CheckError('screenshots', message) }, state.saleIban,
-    undefined, [...state.privateReferences])
+    undefined, [...state.privateReferences], verifiedHashBox)
 }
 
-function registerShot (file, path) {
+function registerShot (file, path, verifiedHashBox) {
   if (state.shotSources.has(file)) throw new CheckError('screenshots', 'duplicate screenshot')
   state.shotSources.set(file, path)
-  state.screenshots.push({ file, sha256: sha256File(path) })
+  const item = { file, sha256: sha256File(path) }
+  if (verifiedHashBox !== undefined) item.verifiedHashBox = verifiedHashBox
+  state.screenshots.push(item)
 }
 
 function assertShotUnchanged (item) {
@@ -1445,9 +1638,67 @@ function assertShotUnchanged (item) {
   }
 }
 
+async function scanShot (item) {
+  state.scannedShots.delete(item)
+  try {
+    await assertShotRedacted(item.file, state.shotSources.get(item.file), state.runDeadline, item.verifiedHashBox)
+    assertShotUnchanged(item)
+    state.scannedShots.set(item, state.privateReferences.size)
+  } catch (error) {
+    state.refusedShots.add(item)
+    throw error
+  }
+}
+
+function copyShot (item) {
+  if (state.copiedShots.has(item)) return
+  prepareScreenshots(state.options.screenshots)
+  const dest = join(state.options.screenshots, item.file)
+  const source = openSync(state.shotSources.get(item.file), constants.O_RDONLY | constants.O_NOFOLLOW)
+  let bytes
+  try {
+    bytes = readFileSync(source)
+  } finally {
+    closeSync(source)
+  }
+  if (createHash('sha256').update(bytes).digest('hex') !== item.sha256) throw new CheckError('screenshots', 'screenshot changed before copy')
+  const fd = openSync(dest, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600)
+  try {
+    try {
+      writeFileSync(fd, bytes)
+    } finally {
+      closeSync(fd)
+    }
+    if (sha256File(dest) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed during the copy')
+    state.copiedShots.add(item)
+  } catch (error) {
+    unlinkSync(dest)
+    throw error
+  }
+}
+
 function discardCopiedShots () {
-  for (const dest of state.copiedShots.splice(0)) {
-    try { unlinkSync(dest) } catch (error) { cleanupWarning(error) }
+  if (state.proofStarted) return
+  for (const item of state.copiedShots) {
+    try { unlinkSync(join(state.options.screenshots, item.file)) } catch (error) { cleanupWarning(error) }
+  }
+  state.copiedShots.clear()
+}
+
+async function keepFailedShots () {
+  if (!state.proofStarted) return
+  const allowed = new Set(saleFlowShots())
+  if (isTransactionHash(state.evidence.hash)) allowed.add(explorerShotName(state.evidence.hash.toLowerCase()))
+  for (const item of state.screenshots) {
+    if (state.refusedShots.has(item) || state.copiedShots.has(item)) continue
+    if (!allowed.has(item.file) && !item.verifiedHashBox) continue
+    try {
+      if (state.scannedShots.get(item) !== state.privateReferences.size) {
+        if (state.interrupted) continue
+        await scanShot(item)
+      }
+      copyShot(item)
+    } catch (error) { cleanupWarning(error) }
   }
 }
 
@@ -1458,8 +1709,7 @@ async function assertPreSendShots (names) {
     const item = state.screenshots.find(shot => shot.file === name)
     if (!item) throw new CheckError('screenshots', `nothing sent: ${name} is missing`)
     try {
-      await assertShotRedacted(item.file, state.shotSources.get(item.file))
-      assertShotUnchanged(item)
+      await scanShot(item)
     } catch (error) {
       if (error instanceof CheckError && error.failedCheck === 'screenshots') throw new CheckError('screenshots', `nothing sent: ${error.message}`)
       throw error
@@ -1468,19 +1718,10 @@ async function assertPreSendShots (names) {
 }
 
 async function copyShots () {
-  for (const item of state.screenshots) {
-    await assertShotRedacted(item.file, state.shotSources.get(item.file))
-    assertShotUnchanged(item)
-  }
+  for (const item of state.screenshots) await scanShot(item)
   if (state.interrupted) throw new CheckError('interrupted', 'run interrupted before screenshots were kept')
   try {
-    for (const item of state.screenshots) {
-      assertShotUnchanged(item)
-      const dest = join(state.options.screenshots, item.file)
-      copyFileSync(state.shotSources.get(item.file), dest, constants.COPYFILE_EXCL)
-      state.copiedShots.push(dest)
-      if (sha256File(dest) !== item.sha256) throw new CheckError('screenshots', 'screenshot changed during the copy')
-    }
+    for (const item of state.screenshots) copyShot(item)
   } catch {
     discardCopiedShots()
     throw new CheckError('screenshots', 'screenshot copy failed')
@@ -1637,7 +1878,13 @@ function walkHierarchy (node, hashes, matched) {
     for (const item of node) walkHierarchy(item, hashes, matched)
     return
   }
-  const matchedHere = matched || identifierValues(node).includes('send-success-hash')
+  const identifiers = identifierValues(node)
+  if (identifiers.includes('send-error')) {
+    const codes = ['PAYMASTER_ERROR', 'BUNDLER_ERROR', 'USER_OPERATION_ERROR']
+    const code = labelValues(node).find(value => codes.includes(value))
+    throw new CheckError('wallet-send', code ? `the wallet reported a send error (${code})` : 'the wallet reported a send error')
+  }
+  const matchedHere = matched || identifiers.includes('send-success-hash')
   if (matchedHere) collectHashes(node, hashes)
   const children = Array.isArray(node.children) ? node.children : Array.isArray(node.elements) ? node.elements : []
   for (const child of children) walkHierarchy(child, hashes, matchedHere)
@@ -1678,64 +1925,38 @@ async function rpcResult (url, method, hash, deadline, maxTimeout) {
     endpoint.password = ''
   }
   const remaining = deadline - Date.now()
-  if (remaining <= 0) throw new Error('receipt deadline reached')
+  if (remaining <= 0) throw new ReadDeadlineError('receipt deadline reached')
   // The deadline covers the body, which is read as a stream of at most 8 MiB.
   const body = await postJsonRpc(endpoint.toString(), { jsonrpc: '2.0', id: 1, method, params: [hash] },
     { timeout: Math.min(remaining, maxTimeout), headers })
-  if (Date.now() >= deadline) throw new Error('receipt deadline reached')
-  if (!body || body.error || !Object.hasOwn(body, 'result')) {
-    throw new Error('RPC returned no receipt result', { cause: body?.error })
+  if (Date.now() >= deadline) throw new ReadDeadlineError('receipt deadline reached')
+  if (!body || body.jsonrpc !== '2.0' || body.id !== 1 || Array.isArray(body)) throw new Error('Invalid RPC reply')
+  if (Object.hasOwn(body, 'error') && !Object.hasOwn(body, 'result') &&
+      Number.isInteger(body.error?.code) && typeof body.error.message === 'string') {
+    throw new Error('RPC returned no receipt result', { cause: body.error })
   }
+  if (Object.hasOwn(body, 'error') || !Object.hasOwn(body, 'result')) throw new Error('Invalid RPC result')
   return body.result
 }
 
 async function readReceipt (hash) {
-  const deadline = Date.now() + 60_000
   const rpc = state.options.rehearse && !state.options.buy ? ARCHIVE_RPC : state.options.rpc
-  while (true) {
-    let raw
-    try {
-      raw = await rpcResult(rpc, 'eth_getTransactionReceipt', hash, deadline, 60_000)
-    } catch (error) {
-      send.noteError(error)
-      if (!isLagging(error) || Date.now() + 2_000 >= deadline) throw new CheckError('receipt', 'receipt read failed')
-      await delay(2_000)
-      state.rpcReadRetries++
-      continue
-    }
-    if (raw) {
-      if (typeof raw.transactionHash !== 'string' || raw.transactionHash.toLowerCase() !== hash.toLowerCase()) {
-        throw new CheckError('receipt', 'transaction hash does not match')
-      }
-      if (!Array.isArray(raw.logs) || raw.logs.some(log => log?.removed === true)) {
-        throw new CheckError('receipt', 'receipt has missing or removed logs')
-      }
-      return raw
-    }
-    if (Date.now() + 2_000 >= deadline) throw new CheckError('receipt', 'no receipt')
-    await delay(2_000)
-    state.rpcReadRetries++
+  const raw = await retryRead(deadline => rpcResult(rpc, 'eth_getTransactionReceipt', hash, deadline, 30_000), {
+    rpc: true, check: 'receipt', message: 'receipt read failed', pending: 'no receipt'
+  })
+  if (typeof raw?.transactionHash !== 'string' || raw.transactionHash.toLowerCase() !== hash.toLowerCase()) {
+    throw new CheckError('receipt', 'transaction hash does not match')
   }
+  if (!Array.isArray(raw.logs) || raw.logs.some(log => log?.removed === true)) {
+    throw new CheckError('receipt', 'receipt has missing or removed logs')
+  }
+  return raw
 }
 
 async function readUserOperationReceipt (hash) {
-  const deadline = Date.now() + 180_000
-  while (true) {
-    let receipt
-    try {
-      receipt = await rpcResult(state.bundlerUrl, 'eth_getUserOperationReceipt', hash, deadline, 20_000)
-    } catch (error) {
-      send.noteError(error)
-      if (Date.now() + 2_000 >= deadline) throw new CheckError('userop-receipt', 'user operation receipt read failed')
-      await delay(2_000)
-      state.rpcReadRetries++
-      continue
-    }
-    if (receipt) return receipt
-    if (Date.now() + 2_000 >= deadline) throw new CheckError('userop-receipt', 'no user operation receipt')
-    await delay(2_000)
-    state.rpcReadRetries++
-  }
+  return retryRead(deadline => rpcResult(state.bundlerUrl, 'eth_getUserOperationReceipt', hash, deadline, 20_000), {
+    rpc: true, check: 'userop-receipt', message: 'user operation receipt read failed', pending: 'no user operation receipt'
+  })
 }
 
 function addressFromTopic (topic, failedCheck) {
@@ -1796,44 +2017,18 @@ async function checkChain (prelude, hash, depositAddress, nonceBefore) {
     throw new CheckError('balance-account-eth', 'receipt has no effectiveGasPrice')
   }
   const fee = gasUsed * quantity(raw.effectiveGasPrice, 'balance-account-eth')
-  const usdtBalance = async (address, blockNumber) => {
-    const value = await readAtBlock(blockNumber, () => prelude.usdt.balanceOf(address, { blockTag: blockNumber }))
-    return BigInt(value)
-  }
-  const ethBalance = async (address, blockNumber) => {
-    const value = await readAtBlock(blockNumber, () => prelude.provider.getBalance(address, blockNumber))
-    return BigInt(value)
-  }
-  let accountUsdtBefore
-  let accountUsdtAfter
-  let depositUsdtBefore
-  let depositUsdtAfter
-  let accountEthBefore
-  let accountEthAfter
-  try {
-    accountUsdtBefore = await usdtBalance(prelude.account, block - 1)
-    accountUsdtAfter = await usdtBalance(prelude.account, block)
-  } catch {
-    throw new CheckError('balance-account-usdt', 'balance read failed')
-  }
+  const accountUsdtBefore = await tokenBalanceAt(prelude, prelude.account, block - 1, 'balance-account-usdt')
+  const accountUsdtAfter = await tokenBalanceAt(prelude, prelude.account, block, 'balance-account-usdt')
   if (accountUsdtBefore - accountUsdtAfter !== USDT_AMOUNT) {
     throw new CheckError('balance-account-usdt', 'account USDT balance did not fall by 1000000')
   }
-  try {
-    depositUsdtBefore = await usdtBalance(depositAddress, block - 1)
-    depositUsdtAfter = await usdtBalance(depositAddress, block)
-  } catch {
-    throw new CheckError('balance-deposit-usdt', 'balance read failed')
-  }
+  const depositUsdtBefore = await tokenBalanceAt(prelude, depositAddress, block - 1, 'balance-deposit-usdt')
+  const depositUsdtAfter = await tokenBalanceAt(prelude, depositAddress, block, 'balance-deposit-usdt')
   if (depositUsdtAfter - depositUsdtBefore !== USDT_AMOUNT) {
     throw new CheckError('balance-deposit-usdt', 'deposit USDT balance did not rise by 1000000')
   }
-  try {
-    accountEthBefore = await ethBalance(prelude.account, block - 1)
-    accountEthAfter = await ethBalance(prelude.account, block)
-  } catch {
-    throw new CheckError('balance-account-eth', 'balance read failed')
-  }
+  const accountEthBefore = await etherBalanceAt(prelude, prelude.account, block - 1, 'balance-account-eth')
+  const accountEthAfter = await etherBalanceAt(prelude, prelude.account, block, 'balance-account-eth')
   if (accountEthBefore - accountEthAfter !== fee) {
     throw new CheckError('balance-account-eth', 'account ETH balance did not fall by the effective fee')
   }
@@ -1933,7 +2128,7 @@ async function checkSponsoredChain (prelude, userOpHash, depositAddress) {
   let paymasterCode
   try {
     // prelude.provider is the archive provider in a rehearsal, and the sale RPC otherwise.
-    paymasterCode = await readAtBlock(block, () => prelude.provider.getCode(paymaster, block))
+    paymasterCode = await readAtBlock(block, () => prelude.provider.getCode(paymaster, block), 'userop-event', 'paymaster code read failed')
   } catch (error) {
     send.noteError(error)
     if (error instanceof CheckError) throw error
@@ -2005,28 +2200,13 @@ function assertOperationMovements (logs, account, depositAddress, amount, symbol
 }
 
 async function readTransaction (hash) {
-  const deadline = Date.now() + 60_000
-  while (true) {
-    let tx
-    try {
-      tx = await rpcResult(state.options.rpc, 'eth_getTransactionByHash', hash, deadline, 60_000)
-    } catch (error) {
-      send.noteError(error)
-      if (!isLagging(error) || Date.now() + 2_000 >= deadline) throw new CheckError('transfer-value', 'transaction read failed')
-      await delay(2_000)
-      state.rpcReadRetries++
-      continue
-    }
-    if (tx) {
-      if (!isTransactionHash(tx.hash) || tx.hash.toLowerCase() !== hash.toLowerCase()) {
-        throw new CheckError('transfer-value', 'transaction hash does not match')
-      }
-      return tx
-    }
-    if (Date.now() + 2_000 >= deadline) throw new CheckError('transfer-value', 'transaction missing')
-    await delay(2_000)
-    state.rpcReadRetries++
+  const tx = await retryRead(deadline => rpcResult(state.options.rpc, 'eth_getTransactionByHash', hash, deadline, 30_000), {
+    rpc: true, check: 'transfer-value', message: 'transaction read failed', pending: 'transaction missing'
+  })
+  if (!isTransactionHash(tx?.hash) || tx.hash.toLowerCase() !== hash.toLowerCase()) {
+    throw new CheckError('transfer-value', 'transaction hash does not match')
   }
+  return tx
 }
 
 async function etherBalanceAt (prelude, address, blockNumber, failedCheck) {
@@ -2034,7 +2214,7 @@ async function etherBalanceAt (prelude, address, blockNumber, failedCheck) {
     const read = () => prelude.provider.getBalance(address, blockNumber)
     // The archive RPC is the only reader that still serves a block from a finished sale.
     if (prelude.archive) return readArchiveQuantity(read, failedCheck)
-    const value = await readAtBlock(blockNumber, read)
+    const value = await readAtBlock(blockNumber, read, failedCheck)
     return BigInt(value)
   } catch (error) {
     send.noteError(error)
@@ -2047,7 +2227,7 @@ async function tokenBalanceAt (prelude, address, blockNumber, failedCheck) {
   try {
     const read = () => prelude.usdt.balanceOf(address, { blockTag: blockNumber })
     if (prelude.archive) return readArchiveQuantity(read, failedCheck)
-    const value = await readAtBlock(blockNumber, read)
+    const value = await readAtBlock(blockNumber, read, failedCheck)
     return BigInt(value)
   } catch (error) {
     send.noteError(error)
@@ -2191,31 +2371,22 @@ async function sessionFor (seed, rpc) {
     .registerWallet(key, WalletManagerEvm, { provider: rpc })
     .registerProtocol(key, 'dfx', DfxProtocol, {
       environment: production ? 'production' : 'sandbox',
-      network: production ? 'polygon' : 'sepolia'
+      network: production ? 'polygon' : 'sepolia',
+      fetch: moduleFetch
     })
   state.wdk = wdk
-  let sellUrl
+  const target = production ? 'production' : 'sandbox'
   try {
     const account = await wdk.getAccount(key, 0)
     const fiat = account.getFiatProtocol('dfx')
     state.fiat = fiat
     const asset = selectedAsset()
     const cryptoAmount = production ? state.options.amountBase : asset.baseUnits
-    ;({ sellUrl } = await fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount }))
-  } catch {
-    throw new CheckError('backend-auth', production ? 'production sign-in failed' : 'sandbox sign-in failed')
+    return await openSession(() => fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount }), target)
+  } catch (error) {
+    if (error instanceof CheckError) throw error
+    throw new CheckError('backend-auth', `${target} sign-in failed`)
   }
-  rememberSecret(sellUrl)
-  let session
-  try {
-    session = new URL(sellUrl).searchParams.get('session')
-  } catch {
-    session = null
-  }
-  if (!session) throw new CheckError('backend-auth', production ? 'production sign-in returned no session' : 'sandbox sign-in returned no session')
-  rememberSecret(session)
-  state.session = session
-  return session
 }
 
 async function bindDepositAddress (session, iban, clipboardAddress) {
@@ -2265,37 +2436,34 @@ function withoutPrivateOutput (row) {
   return rest
 }
 
-async function readTransactions (session, preflight = false, deadline = Date.now() + 30_000) {
+async function readTransactions (session, preflight = false, deadline = proofDeadline()) {
   const fail = (check, message) => {
     if (preflight) throw new NotRunError(`not run: ${message}`)
     throw new CheckError(check, message)
   }
-  const remaining = deadline - Date.now()
-  if (remaining <= 0) fail('backend-deadline', 'transaction list deadline reached')
-  state.backendReads++
-  let response
-  try {
-    response = await fetch(`${apiOrigin()}/v1/transaction`, {
-      headers: { authorization: `Bearer ${session}`, accept: 'application/json' },
-      redirect: 'error',
-      signal: AbortSignal.timeout(Math.min(remaining, 30_000))
-    })
-  } catch (error) {
-    send.noteError(error)
-    if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
-    fail('backend-read', 'transaction list unreachable')
-  }
-  if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
-  if (!response.ok) fail('backend-read', `transaction list returned HTTP ${response.status}`)
   let body
   try {
-    body = parseNumbers(await readDfxText(response))
+    const text = await backendText(`${apiOrigin()}/v1/transaction`, () => {
+      state.backendReads++
+      const token = state.sessionRenewed ? state.session : session
+      return { headers: { authorization: `Bearer ${token}`, accept: 'application/json' } }
+    }, {
+      check: 'backend-read',
+      deadlineCheck: 'backend-deadline',
+      message: 'transaction list unreachable',
+      deadline,
+      strict: preflight || !state.proofStarted,
+      renew: renewSession
+    })
+    body = parseNumbers(text)
   } catch (error) {
-    send.noteError(error)
-    if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
+    if (error instanceof CheckError) fail(error.failedCheck, error.message)
     fail('backend-read', 'transaction list was not JSON')
   }
   if (!Array.isArray(body)) fail('backend-shape', 'transaction list was not an array')
+  if (!preflight && state.proofStarted && body.some(row => !row || typeof row !== 'object' || Array.isArray(row))) {
+    fail('backend-shape', 'transaction list contains an invalid record')
+  }
   const rows = body.map(row => row && typeof row === 'object' && !Array.isArray(row)
     ? {
         ...withoutPrivateOutput(row),
@@ -2306,7 +2474,7 @@ async function readTransactions (session, preflight = false, deadline = Date.now
         outputAmount: numberText(row.outputAmount)
       }
     : row)
-  if (Date.now() >= deadline) fail('backend-deadline', 'transaction list deadline reached')
+  if (Date.now() >= deadline) fail('backend-deadline', `transaction list deadline reached after ${state.backendReadRetries} repeated reads`)
   return rows
 }
 
@@ -2332,19 +2500,20 @@ function inspectSaleRows (rows, hash) {
 
 async function followBackend (session, hash, deadline) {
   let last = null
+  const start = state.backendReadRetries
   while (true) {
     const found = inspectSaleRows(await readTransactions(session, false, deadline), hash)
     if (found.row) last = found.row
     if (found.booked && Date.now() < deadline) return found.row
-    if (Date.now() + 20_000 > deadline) {
-      const reason = last?.reason ?? 'none'
-      const current = last?.state ?? 'none'
-      if (productionTarget() && current === 'PayoutInProgress') {
-        throw new CheckError('booking-incomplete', 'the sale was sent and DFX booked it to PayoutInProgress, but it did not reach Completed within --follow')
+    const remaining = deadline - Date.now()
+    if (remaining <= 1_000) {
+      const repeats = state.backendReadRetries - start
+      if (productionTarget() && last?.state === 'PayoutInProgress') {
+        throw new CheckError('booking-incomplete', `the sale was sent and DFX booked it to PayoutInProgress, but it did not reach Completed within --follow after ${repeats} repeated reads`)
       }
-      throw new CheckError('backend-deadline', `last state ${current}; reason ${reason}`)
+      throw new CheckError('backend-deadline', `sale follow deadline reached after ${repeats} repeated reads`)
     }
-    await delay(20_000)
+    await delay(Math.min(20_000, remaining - 1_000))
   }
 }
 
@@ -2463,47 +2632,72 @@ async function maskedScreenshot (page, filePath, ibans, widget, step, keep, fail
   })
 }
 
+async function capturePages (browser, kind, deadline, capture) {
+  const check = `${kind}-capture`
+  for (let attempt = 0; attempt < 3 && !state.interrupted && Date.now() < deadline; attempt++) {
+    if (attempt) {
+      const wait = attempt * 15_000
+      if (Date.now() + wait >= deadline) break
+      await delay(wait, undefined, { signal: state.captureWait.signal })
+      if (state.interrupted || Date.now() >= deadline) break
+      state[`${kind}Reloads`]++
+    }
+    let context
+    let page
+    try {
+      context = await browser.newContext({
+        locale: 'en-US',
+        viewport: { width: 1440, height: 1100 },
+        deviceScaleFactor: kind === 'booking' ? 2 : 1
+      })
+      page = await readBeforeDeadline(deadline, () => context.newPage())
+      await capture(page, attempt)
+      return
+    } catch (error) {
+      send.noteError(error)
+      if (error instanceof CheckError) throw error
+      const closed = page?.isClosed?.() || /target .*closed|page closed|page crashed/i.test(error.message)
+      if (state.interrupted || (!closed && error.name !== 'TimeoutError' && !(error instanceof NavigationError))) break
+    } finally {
+      if (context) await context.close().catch(() => {})
+    }
+  }
+  throw new CheckError(check, `${kind} capture failed`)
+}
+
+class NavigationError extends Error {}
+
+async function navigate (page, url, deadline, waitUntil = 'load') {
+  try {
+    const response = await page.goto(url, { waitUntil, timeout: Math.max(1, Math.min(30_000, deadline - Date.now())) })
+    if (response && !response.ok()) throw new NavigationError()
+  } catch (error) {
+    send.noteError(error)
+    throw new NavigationError()
+  }
+}
+
 async function captureExplorer (browser, hash) {
   const name = explorerShotName(hash)
   const filePath = absentShot(name, 'explorer-capture')
-  let context
-  try {
-    context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } })
-    const page = await context.newPage()
-    const deadline = Date.now() + 300_000
-    while (Date.now() < deadline) {
-      try {
-        await page.goto(`${explorerOrigin()}/tx/${hash}`, { waitUntil: 'domcontentloaded', timeout: Math.max(1, deadline - Date.now()) })
-      } catch (error) {
-        send.noteError(error)
-        if (error.name === 'TimeoutError' && Date.now() >= deadline) break
-        throw error
-      }
-      try {
-        await page.waitForFunction(value => {
-          const text = globalThis.document.body?.innerText || ''
-          return text.toLowerCase().includes(value.toLowerCase()) && /\bSuccess\b/.test(text)
-        }, hash, { timeout: Math.min(5_000, Math.max(1, deadline - Date.now())) })
-      } catch (error) {
-        send.noteError(error)
-        if (error.name !== 'TimeoutError') throw error
-        if (Date.now() >= deadline) break
-        state.explorerReloads++
-        continue
-      }
-      if (Date.now() >= deadline) break
-      await readBeforeDeadline(deadline, () => maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], false, 'explorer', [hash], 'explorer-capture'))
-      registerShot(name, filePath)
-      return
+  const deadline = Math.min(state.runDeadline, Date.now() + 300_000)
+  await capturePages(browser, 'explorer', deadline, async (page, attempt) => {
+    await navigate(page, `${explorerOrigin()}/tx/${hash}`, deadline, 'domcontentloaded')
+    const transactionSucceeded = value => {
+      const text = globalThis.document.body?.innerText || ''
+      const displayed = /Transaction Hash\s*:?\s*(0x[a-f0-9]{64})\b/i.exec(text)
+      if (displayed && displayed[1].toLowerCase() !== value.toLowerCase()) return 'mismatch'
+      if (/\bStatus(?:\s+and\s+method)?\s*:?\s*(?:Failed|Reverted)\b/i.test(text)) return 'failed'
+      return text.toLowerCase().includes(value.toLowerCase()) && /\bStatus(?:\s+and\s+method)?\b\s*:?\s*Success\b/.test(text)
     }
-    throw new CheckError('explorer-capture', 'explorer did not show the hash and Success within 5 minutes')
-  } catch (error) {
-    send.noteError(error)
-    if (error instanceof CheckError) throw error
-    throw new CheckError('explorer-capture', 'explorer capture failed')
-  } finally {
-    if (context) await context.close().catch(() => {})
-  }
+    const result = await page.waitForFunction(transactionSucceeded, hash, { timeout: Math.max(1, Math.min(attempt === 2 ? Infinity : 5_000, deadline - Date.now())) })
+    if (await result.jsonValue() !== true) throw new CheckError('explorer-capture', 'explorer transaction failed')
+    await readBeforeDeadline(deadline, () => maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], false, 'explorer', [hash], 'explorer-capture'))
+    if (await readBeforeDeadline(deadline, () => page.evaluate(transactionSucceeded, hash)) !== true) {
+      throw new CheckError('explorer-capture', 'explorer transaction changed during capture')
+    }
+    registerShot(name, filePath)
+  })
 }
 
 // The page text must not hold a known bank reference of a fiat payout. Compared without whitespace,
@@ -2521,39 +2715,58 @@ async function assertNoPrivateReference (page) {
   if (shown) throw new CheckError('booking-capture', 'the booking page shows the private bank reference of the payout')
 }
 
-async function captureBookingPage (browser, session, uid, expected, keep, onCompleted, deadline) {
+async function verifiedHashBox (page, hash) {
+  const box = await page.evaluate(({ value, path }) => {
+    const matches = [...globalThis.document.querySelectorAll('body *')].filter(el => {
+      const own = [...el.childNodes].filter(node => node.nodeType === globalThis.Node.TEXT_NODE)
+        .map(node => node.textContent).join('').trim()
+      if (own.toLowerCase() !== value || el.innerText?.trim().toLowerCase() !== value) return false
+      const rect = el.getBoundingClientRect()
+      return rect.width > 0 && rect.height > 0 && el.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })
+    })
+    if (matches.length !== 1 || !matches[0].matches('a[href]') || matches[0].pathname?.toLowerCase() !== path) return null
+    const rect = matches[0].getBoundingClientRect()
+    const scale = globalThis.devicePixelRatio
+    const x = Math.floor(rect.left * scale)
+    const y = Math.floor(rect.top * scale)
+    return { x, y, width: Math.ceil(rect.right * scale) - x, height: Math.ceil(rect.bottom * scale) - y }
+  }, { value: shortenedTx(hash), path: `/tx/${hash.toLowerCase()}` })
+  if (!box || box.width <= 0 || box.height <= 0 || box.x < 0 || box.y < 0 ||
+      box.width > MAX_HASH_BOX_WIDTH || box.height > MAX_HASH_BOX_HEIGHT || box.x + box.width > 2880 || box.y + box.height > 2200) {
+    throw new CheckError('booking-capture', 'expected one visible link to the full transaction hash within the capture bounds')
+  }
+  return box
+}
+
+async function captureBookingPage (browser, session, uid, hash, expected, keep, onCompleted, deadline = state.runDeadline) {
   const name = bookingShotName(uid, session)
   const filePath = absentShot(name, 'booking-capture')
-  const read = action => deadline === undefined ? action() : readBeforeDeadline(deadline, action)
-  let context
-  try {
-    context = await browser.newContext({ locale: 'en-US', viewport: { width: 1440, height: 1100 } })
-    const page = await read(() => context.newPage())
+  const stop = Math.min(deadline, state.runDeadline)
+  const read = action => readBeforeDeadline(stop, action)
+  const stateCheck = expected.find(item => item.label === 'State')
+  await capturePages(browser, 'booking', stop, async page => {
     // Without a session the app loads the public transaction by uid (GET /v1/transaction/single?uid=
     // without Authorization), which shows the id, type, state and hashes but not the bank reference
     // of a fiat payout. With a session the page of a completed sale prints that reference.
-    await read(() => page.goto(`${appOrigin()}/tx/${encodeURIComponent(String(uid))}?lang=en`))
-    const stateCheck = expected.find(item => item.label === 'State')
+    await navigate(page, `${appOrigin()}/tx/${encodeURIComponent(String(uid))}?lang=en`, stop)
     const waitForState = async () => {
-      try {
-        const handle = await read(() => page.waitForFunction(({ checks, allowCompleted }) => {
-          const lines = (globalThis.document.body?.innerText || '').split('\n').map(line => line.trim()).filter(Boolean)
-          const valueFor = label => {
-            const indexes = lines.flatMap((line, index) => line === label ? [index] : [])
-            return indexes.length === 1 ? lines[indexes[0] + 1] : undefined
-          }
-          return checks.every(item => {
-            const value = valueFor(item.label)
-            return (item.lowercase ? value?.toLowerCase() : value) === item.value ||
-              (item.label === 'State' && allowCompleted && value === 'Completed')
-          }) && valueFor('State')
-        }, { checks: expected, allowCompleted: Boolean(onCompleted) }, { timeout: 60_000 }))
-        return await read(() => handle.jsonValue())
-      } catch (error) {
-        send.noteError(error)
-        if (error.name !== 'TimeoutError') throw error
-        throw new CheckError('booking-capture', 'Booking page did not show id, hash and state within 60 seconds')
-      }
+      const handle = await read(() => page.waitForFunction(({ checks, allowCompleted }) => {
+        const lines = (globalThis.document.body?.innerText || '').split('\n').map(line => line.trim()).filter(Boolean)
+        const valueFor = label => {
+          const indexes = lines.flatMap((line, index) => line === label ? [index] : [])
+          return indexes.length === 1 ? lines[indexes[0] + 1] : undefined
+        }
+        if (checks.some(item => lines.filter(line => line === item.label).length > 1)) return 'mismatch'
+        if (checks.some(item => !valueFor(item.label))) return false
+        return checks.every(item => {
+          const value = valueFor(item.label)
+          return (item.lowercase ? value?.toLowerCase() : value) === item.value ||
+            (item.label === 'State' && allowCompleted && value === 'Completed')
+        }) ? valueFor('State') : 'mismatch'
+      }, { checks: expected, allowCompleted: Boolean(onCompleted) }, { timeout: Math.min(60_000, Math.max(1, stop - Date.now())) }))
+      const shown = await read(() => handle.jsonValue())
+      if (shown === 'mismatch') throw new CheckError('booking-capture', 'booking id, type, hash or state does not match')
+      return shown
     }
     let shown = await waitForState()
     while (true) {
@@ -2563,26 +2776,25 @@ async function captureBookingPage (browser, session, uid, expected, keep, onComp
         stateCheck.value = shown
       }
       await read(() => assertNoPrivateReference(page))
+      const box = await read(() => verifiedHashBox(page, hash))
       await read(() => maskedScreenshot(page, filePath, state.saleIban ? [state.saleIban] : [], true, 'booking', keep, 'booking-capture'))
       const after = await waitForState()
-      if (after === shown) break
-      await assertShotRedacted(name, filePath, Math.min(deadline ?? Infinity, state.runDeadline))
+      if (after === shown) {
+        const current = await read(() => verifiedHashBox(page, hash))
+        if (JSON.stringify(current) !== JSON.stringify(box)) throw new CheckError('booking-capture', 'transaction hash moved during capture')
+        registerShot(name, filePath, box)
+        return
+      }
+      await assertShotRedacted(name, filePath, stop, box)
       shown = after
     }
-    registerShot(name, filePath)
-  } catch (error) {
-    send.noteError(error)
-    if (error instanceof CheckError) throw error
-    throw new CheckError('booking-capture', 'booking capture failed')
-  } finally {
-    if (context) await context.close().catch(() => {})
-  }
+  })
 }
 
 async function captureBooking (browser, session, hash, sale, deadline) {
   const stateText = sale.state === 'Completed' ? 'Completed' : 'Payout in progress'
   const inputTx = shortenedTx(hash)
-  await captureBookingPage(browser, session, sale.uid, [
+  await captureBookingPage(browser, session, sale.uid, hash, [
     { label: 'ID', value: String(sale.id) },
     { label: 'Type', value: 'Sell' },
     { label: 'State', value: stateText },
@@ -2594,7 +2806,7 @@ async function captureBooking (browser, session, hash, sale, deadline) {
 
 async function capturePurchaseBooking (browser, session, hash, row) {
   const outputTx = shortenedTx(hash)
-  await captureBookingPage(browser, session, row.uid, [
+  await captureBookingPage(browser, session, row.uid, hash, [
     { label: 'ID', value: String(row.id) },
     { label: 'Type', value: 'Buy' },
     { label: 'State', value: 'Completed' },
@@ -2633,14 +2845,8 @@ async function assertModuleStatus (sale, session, hash, deadline) {
   if (sale.state !== 'PayoutInProgress' && sale.state !== 'Completed') {
     throw new CheckError('module-status', 'module status does not match the sale')
   }
-  let detail
-  try {
-    const read = () => state.fiat.getTransactionDetail(String(sale.uid))
-    detail = deadline === undefined ? await read() : await readBeforeDeadline(deadline, read)
-  } catch (error) {
-    send.noteError(error)
-    throw new CheckError('module-status', 'module detail failed')
-  }
+  const detail = await moduleRead(() => state.fiat.getTransactionDetail(String(sale.uid)),
+    'module-status', 'module detail failed', deadline)
   if (sale.state === 'PayoutInProgress' && detail?.status === 'completed') {
     sale = await refreshCompletedSale(session, hash, sale, deadline)
   }
@@ -2649,7 +2855,7 @@ async function assertModuleStatus (sale, session, hash, deadline) {
     throw new CheckError('module-status', 'module status does not match the sale')
   }
   if (deadline !== undefined && Date.now() >= deadline) {
-    throw new CheckError('backend-deadline', 'sale booking deadline reached')
+    throw new CheckError('backend-deadline', `sale booking deadline reached after ${state.backendReadRetries} repeated reads`)
   }
   state.evidence.moduleStatus = {
     cryptoAsset: detail.cryptoAsset,
@@ -2722,7 +2928,7 @@ function assertInstalledBundle (prelude, phase) {
 
 async function confirmedNonce (provider, address, blockNumber) {
   try {
-    return BigInt(await readAtBlock(blockNumber, () => provider.getTransactionCount(address, blockNumber)))
+    return BigInt(await readAtBlock(blockNumber, () => provider.getTransactionCount(address, blockNumber), 'nonce', 'nonce read failed'))
   } catch (error) {
     if (error instanceof CheckError) throw error
     throw new CheckError('nonce', 'nonce read failed')
@@ -2730,6 +2936,11 @@ async function confirmedNonce (provider, address, blockNumber) {
 }
 
 async function pendingNonce (provider, address) {
+  if (state.proofStarted) {
+    return retryRead(async () => BigInt(await provider.getTransactionCount(address, 'pending')), {
+      rpc: true, check: 'nonce', message: 'nonce read failed'
+    })
+  }
   const deadline = Date.now() + 60_000
   while (true) {
     try {
@@ -2754,8 +2965,12 @@ async function observeMinutes (minutes) {
 async function headBlock (provider) {
   let block
   try {
-    block = Number(await provider.getBlockNumber())
-  } catch {
+    const read = () => provider.getBlockNumber()
+    block = Number(state.proofStarted
+      ? await retryRead(read, { rpc: true, check: 'nonce', message: 'block read failed' })
+      : await read())
+  } catch (error) {
+    if (error instanceof CheckError) throw error
     throw new CheckError('nonce', 'block read failed')
   }
   if (!Number.isSafeInteger(block) || block < 0) throw new CheckError('nonce', 'block number is not usable')
@@ -2830,7 +3045,7 @@ async function rejectShotSet (expectedShots) {
 async function entryPointNonce (prelude, blockNumber) {
   const entryPoint = new Contract(ENTRY_POINT, ENTRY_POINT_NONCE_ABI, prelude.provider)
   try {
-    return BigInt(await readAtBlock(blockNumber, () => entryPoint.getNonce(prelude.account, 0, { blockTag: blockNumber })))
+    return BigInt(await readAtBlock(blockNumber, () => entryPoint.getNonce(prelude.account, 0, { blockTag: blockNumber }), 'nonce', 'EntryPoint nonce read failed'))
   } catch (error) {
     send.noteError(error)
     if (error instanceof CheckError) throw error
@@ -2923,6 +3138,7 @@ async function rejectTransfer (prelude, depositAddress, depositRaw) {
     throw new CheckError('wallet-confirmations', `completed send-confirm taps: ${confirmations}`, state.failedStep)
   }
   if (flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed', state.failedStep)
+  state.proofStarted = true
   await observeMinutes(options.follow)
   const toBlock = await headBlock(prelude.provider)
   const nonceAfter = await confirmedNonce(prelude.provider, prelude.account, toBlock)
@@ -3012,7 +3228,6 @@ function assertBuyFlowShots () {
 async function saleSession (seed, rpc) {
   const wdk = productionWdk(seed, rpc)
   state.wdk = wdk
-  let sellUrl
   try {
     const account = await wdk.getAccount('polygon', 0)
     const fiat = account.getFiatProtocol('dfx')
@@ -3021,94 +3236,103 @@ async function saleSession (seed, rpc) {
     // The amount is only amount-in on that URL. The rehearsed sale amount comes from the chain, later.
     // The session is opened for the selected asset, one unit of it.
     const asset = selectedAsset()
-    ;({ sellUrl } = await fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount: 10n ** BigInt(asset.decimals) }))
-  } catch {
+    return await openSession(() => fiat.sell({ cryptoAsset: asset.symbol, fiatCurrency: 'EUR', cryptoAmount: 10n ** BigInt(asset.decimals) }), 'production')
+  } catch (error) {
+    if (error instanceof CheckError) throw error
     throw new CheckError('backend-auth', 'production sign-in failed')
   }
-  rememberSecret(sellUrl)
-  let session
-  try {
-    session = new URL(sellUrl).searchParams.get('session')
-  } catch {
-    session = null
-  }
-  if (!session) throw new CheckError('backend-auth', 'production sign-in returned no session')
-  rememberSecret(session)
-  state.session = session
-  return session
 }
 
 async function purchaseSession (seed, rpc, fiatCents) {
   const wdk = productionWdk(seed, rpc)
   state.wdk = wdk
-  let buyUrl
   try {
     const account = await wdk.getAccount('polygon', 0)
     const fiat = account.getFiatProtocol('dfx')
     state.fiat = fiat
-    ;({ buyUrl } = await fiat.buy({
+    return await openSession(() => fiat.buy({
       cryptoAsset: selectedAsset().symbol,
       fiatCurrency: 'EUR',
       fiatAmount: BigInt(fiatCents),
       config: { network: 'polygon' }
-    }))
-  } catch {
+    }), 'production')
+  } catch (error) {
+    if (error instanceof CheckError) throw error
     throw new CheckError('backend-auth', 'production sign-in failed')
   }
-  rememberSecret(buyUrl)
-  let session
-  try {
-    session = new URL(buyUrl).searchParams.get('session')
-  } catch {
-    session = null
-  }
-  if (!session) throw new CheckError('backend-auth', 'production sign-in returned no session')
-  rememberSecret(session)
-  state.session = session
-  return session
 }
 
 async function followPurchase (session, externalId, baseline, followMinutes) {
-  const deadline = Date.now() + followMinutes * 60_000
+  const deadline = Math.min(state.runDeadline, Date.now() + followMinutes * 60_000)
   const started = Date.now()
+  const startRetries = state.backendReadRetries
   let last = null
+  let unassigned = ''
   try {
     while (true) {
       if (state.interrupted) throw new CheckError('interrupted', 'purchase may still be pending')
-      const rows = await readTransactions(session, false, deadline)
-      const fresh = rows.filter(row => row && row.type === 'Buy' && row.id != null && !baseline.has(String(row.id)))
-      const foreign = fresh.filter(row => row.externalTransactionId !== externalId)
+      let rows
+      try {
+        rows = await readTransactions(session, false, deadline)
+      } catch (error) {
+        if (error.failedCheck === 'backend-deadline') error.message += unassigned
+        throw error
+      }
+      const fresh = rows.filter(row => row.type === 'Buy' && !baseline.has(String(row.id)))
+      const waiting = fresh.filter(row => row.externalTransactionId == null)
+      const ids = waiting.map(row => /^[1-9]\d{0,15}$/.test(row.id) ? row.id : 'unknown')
+      unassigned = waiting.length ? `; new buy with null externalTransactionId (id ${ids.join(', ')})` : ''
+      const foreign = fresh.filter(row => row.externalTransactionId != null && row.externalTransactionId !== externalId)
       if (foreign.length > 0) throw new CheckError('backend-match', `found ${foreign.length} new buy records with a different external id`)
-      const ours = fresh.filter(row => row.externalTransactionId === externalId)
+      const ours = rows.filter(row => row.externalTransactionId === externalId)
+      if (last && (ours.length !== 1 || ours[0].id !== last.id || ours[0].uid !== last.uid)) {
+        throw new CheckError('backend-match', 'purchase disappeared or changed id or uid')
+      }
       if (ours.length > 1) throw new CheckError('backend-count', `found ${ours.length} records`)
-      if (ours.length === 1) {
-        last = ours[0]
+      const row = ours[0]
+      if (row) {
+        if (baseline.has(String(row.id))) throw new CheckError('backend-match', 'purchase id was already present before the order')
+        plain(row.id, 'backend-shape')
+        plain(row.uid, 'backend-shape')
+        if (!String(row.id).trim() || !String(row.uid).trim()) throw new CheckError('backend-shape', 'purchase identity is empty')
+        assertPurchaseOrder(row, state.options.fiatCents, row.state !== 'Completed')
+        last = row
         if (FAILED_STATES.has(last.state)) {
           throw new CheckError('backend-state', `state ${last.state}; reason ${last.reason ?? 'none'}`)
         }
         if (last.state === 'Completed') {
           if (!isTransactionHash(last.outputTxId)) throw new CheckError('backend-shape', 'outputTxId is not a 32-byte hash')
-          return last
+          if (waiting.length === 0) return last
         }
       }
-      if (Date.now() + 30_000 > deadline) {
-        throw new CheckError('backend-deadline', `last state ${last?.state ?? 'none'}`)
+      const remaining = deadline - Date.now()
+      if (remaining <= 1_000) {
+        throw new CheckError('backend-deadline', `purchase follow deadline reached after ${state.backendReadRetries - startRetries} repeated reads${unassigned}`)
       }
-      await delay(30_000)
+      await delay(Math.min(30_000, remaining - 1_000))
     }
   } finally {
     state.evidence.waitedSeconds = Math.max(0, Math.round((Date.now() - started) / 1000))
   }
 }
 
+function assertPurchaseOrder (row, fiatCents, pending) {
+  const required = value => !pending || value != null
+  if (required(row.type) && row.type !== 'Buy') throw new CheckError('backend-match', 'type is not Buy')
+  if (required(row.inputAsset) && row.inputAsset !== 'EUR') throw new CheckError('backend-shape', 'inputAsset is not EUR')
+  if (required(row.inputAmount)) {
+    const cents = amountCents(row.inputAmount)
+    if (cents == null || cents !== fiatCents) throw new CheckError('backend-shape', 'inputAmount is not the fiat amount')
+  }
+  const asset = selectedAsset()
+  if (required(row.outputAsset) && row.outputAsset !== asset.symbol) throw new CheckError('backend-shape', `outputAsset is not ${asset.symbol}`)
+  if (required(row.outputBlockchain) && row.outputBlockchain !== 'Polygon') throw new CheckError('backend-shape', 'outputBlockchain is not Polygon')
+}
+
 function assertPurchaseShape (row, fiatCents) {
   if (!row || typeof row !== 'object') throw new CheckError('backend-shape', 'record is not an object')
-  if (row.inputAsset !== 'EUR') throw new CheckError('backend-shape', 'inputAsset is not EUR')
-  const cents = amountCents(row.inputAmount)
-  if (cents == null || cents !== fiatCents) throw new CheckError('backend-shape', 'inputAmount is not the fiat amount')
+  assertPurchaseOrder(row, fiatCents, false)
   const asset = selectedAsset()
-  if (row.outputAsset !== asset.symbol) throw new CheckError('backend-shape', `outputAsset is not ${asset.symbol}`)
-  if (row.outputBlockchain !== 'Polygon') throw new CheckError('backend-shape', 'outputBlockchain is not Polygon')
   const output = amountInUnits(row.outputAmount, asset.decimals)
   if (output === null || output <= 0n) {
     throw new CheckError('backend-shape', `outputAmount is not a positive ${asset.symbol} amount with at most ${asset.decimals} decimal places`)
@@ -3189,18 +3413,11 @@ function assertPurchaseBalanceDelta (checks) {
 }
 
 async function readArchiveQuantity (read, failedCheck) {
-  for (let attempt = 0; ; attempt++) {
-    try {
-      return BigInt(await read())
-    } catch {
-      if (attempt >= 5) {
-        throw new CheckError(failedCheck || 'balance', failedCheck ? 'balance read failed' : 'archive balance read failed')
-      }
-      await delay(2_000)
-      state.rpcReadRetries++
-      state.evidence.rpcReadRetries = (state.evidence.rpcReadRetries ?? 0) + 1
-    }
-  }
+  return retryRead(async () => BigInt(await read()), {
+    rpc: true,
+    check: failedCheck || 'balance',
+    message: failedCheck ? 'balance read failed' : 'archive balance read failed'
+  })
 }
 
 async function archiveBalances (account, block) {
@@ -3224,10 +3441,10 @@ async function checkPurchaseBalance (prelude, block, value, baselineUsdt, baseli
   let polLatest
   try {
     archived = await archiveBalances(prelude.account, block)
-    usdtLatest = BigInt(await prelude.usdt.balanceOf(prelude.account))
-    polLatest = BigInt(await prelude.provider.getBalance(prelude.account))
+    usdtLatest = await readArchiveQuantity(() => prelude.usdt.balanceOf(prelude.account), 'balance')
+    polLatest = await readArchiveQuantity(() => prelude.provider.getBalance(prelude.account), 'balance')
   } catch (error) {
-    if (error instanceof CheckError && error.failedCheck === 'balance') throw error
+    if (error instanceof CheckError) throw error
     throw new CheckError('balance', 'balance read failed')
   }
   // The bought asset rises by exactly the payout between the block before and the receipt block;
@@ -3263,13 +3480,8 @@ function purchaseDetailView (detail) {
 }
 
 async function purchaseDetailByExternalId (externalTransactionId) {
-  let detail
-  try {
-    detail = await state.fiat.getTransactionDetail(externalTransactionId, { idType: 'externalTransactionId' })
-  } catch (error) {
-    send.noteError(error)
-    throw new CheckError('module-status', 'module detail failed')
-  }
+  const detail = await moduleRead(() => state.fiat.getTransactionDetail(externalTransactionId, { idType: 'externalTransactionId' }),
+    'module-status', 'module detail failed')
   if (!purchaseDetailIsCompleted(detail)) {
     throw new CheckError('module-status', 'module status does not match the purchase')
   }
@@ -3277,13 +3489,8 @@ async function purchaseDetailByExternalId (externalTransactionId) {
 }
 
 async function purchaseDetailByUid (row) {
-  let detail
-  try {
-    detail = await state.fiat.getTransactionDetail(String(row.uid))
-  } catch (error) {
-    send.noteError(error)
-    throw new CheckError('module-status', 'module detail failed')
-  }
+  const detail = await moduleRead(() => state.fiat.getTransactionDetail(String(row.uid)),
+    'module-status', 'module detail failed')
   if (!purchaseDetailIsCompleted(detail)) {
     throw new CheckError('module-status', 'module status does not match the purchase')
   }
@@ -3341,8 +3548,9 @@ async function buyAndCheck (prelude) {
     throw new CheckError('screenshots', 'purchase widget screenshot is missing')
   }
   assertBuyFlowShots()
-  await assertShotRedacted(BUY_FLOW_SHOTS[0], state.shotSources.get(BUY_FLOW_SHOTS[0]))
+  await scanShot(state.screenshots.find(item => item.file === BUY_FLOW_SHOTS[0]))
   if (state.interrupted) throw new CheckError('interrupted', 'purchase flow interrupted')
+  state.proofStarted = true
   const session = await purchaseSession(prelude.seed, options.rpc, options.fiatCents)
   if (state.interrupted) throw new CheckError('interrupted', 'purchase flow interrupted')
   process.stdout.write(`wallet-ui buy: waiting up to ${options.follow} minutes for the account holder's bank transfer of ${eurText(options.fiatCents)} EUR` + '\n')
@@ -3512,15 +3720,15 @@ async function sendAndCheck (prelude) {
   const flow1 = await runFlow(join(flowDir, production ? 'sell-1-widget-saved-iban.yaml' : 'sell-1-widget.yaml'), flow1Env, flow1Secrets)
   if (flow1.code !== 0) throw new CheckError('flow-1', 'nothing sent', state.failedStep)
   if (state.interrupted) throw new CheckError('interrupted', 'nothing sent')
-  const pasted = await runCapture('xcrun', ['simctl', 'pbpaste', state.udid], 'ignore')
-  if (pasted.code !== 0) throw new CheckError('clipboard', 'nothing sent')
+  const pasted = await runCapture('xcrun', ['simctl', 'pbpaste', state.udid], 'ignore').catch(() => null)
+  if (pasted?.code !== 0 || typeof pasted.stdout !== 'string') throw new CheckError('clipboard', 'nothing sent: the clipboard could not be read')
   const depositRaw = oneLine(pasted.stdout)
-  if (!/^0x[a-fA-F0-9]{40}$/.test(depositRaw)) throw new CheckError('clipboard', 'nothing sent')
+  if (!/^0x[a-fA-F0-9]{40}$/.test(depositRaw)) throw new CheckError('clipboard', 'nothing sent: the copied text is not an address')
   let depositAddress
   try {
     depositAddress = getAddress(depositRaw)
   } catch {
-    throw new CheckError('clipboard', 'nothing sent')
+    throw new CheckError('clipboard', 'nothing sent: the copied address has an invalid checksum')
   }
   if (depositAddress === ZeroAddress || depositAddress === prelude.account) {
     throw new CheckError('deposit-binding', 'nothing sent: deposit address is zero or the sending account')
@@ -3557,6 +3765,7 @@ async function sendAndCheck (prelude) {
     if (confirmations === 0 && flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed without reporting a completed send-confirm', state.failedStep)
     throw new CheckError('wallet-confirmations', `completed send-confirm taps: ${confirmations}`, state.failedStep)
   }
+  state.proofStarted = true
   const hash = await readSuccessHash()
   if (productionTarget()) state.evidence.userOperationHash = hash
   else state.evidence.hash = hash
@@ -3575,9 +3784,10 @@ async function sendAndCheck (prelude) {
   else await checkChain(prelude, hash, depositAddress, nonceBefore)
   if (flow2.code !== 0) throw new CheckError('flow-2', 'flow 2 failed after send-confirm', state.failedStep)
   const chainHash = productionTarget() ? state.evidence.hash : hash
-  const deadline = Date.now() + options.follow * 60_000
-  const sale = await assertModuleStatus(await followBackend(session, chainHash, deadline), session, chainHash, deadline)
-  await captureEvidence(session, chainHash, sale, deadline)
+  const deadline = Math.min(state.runDeadline, Date.now() + options.follow * 60_000)
+  const booked = await followBackend(session, chainHash, deadline)
+  const sale = await assertModuleStatus(booked, session, chainHash)
+  await captureEvidence(session, chainHash, sale, proofDeadline())
   await assertClosed(prelude)
   const explorerName = explorerShotName(chainHash)
   const bookingName = bookingShotName(sale.uid, session)
@@ -3591,8 +3801,10 @@ function measuredRecord () {
   for (const key of recordFields()) {
     if (key === 'date') body.date = new Date().toISOString()
     else if (key === 'backendReads') body.backendReads = state.backendReads
+    else if (key === 'backendReadRetries') body.backendReadRetries = state.backendReadRetries
     else if (key === 'rpcReadRetries') body.rpcReadRetries = state.rpcReadRetries
     else if (key === 'explorerReloads') body.explorerReloads = state.explorerReloads
+    else if (key === 'bookingReloads') body.bookingReloads = state.bookingReloads
     else if (key === 'maestroStepRetries') body.maestroStepRetries = 0
     else if (key === 'screenshots') {
       if (state.screenshots.length || evidence.screenshots) body.screenshots = evidence.screenshots || state.screenshots
@@ -3850,7 +4062,7 @@ async function writeRecord (body) {
 function failureRecord (error) {
   const failedCheck = error instanceof CheckError ? error.failedCheck : 'run'
   const body = measuredRecord()
-  if (body.screenshots) body.screenshots = []
+  if (body.screenshots) body.screenshots = state.screenshots.filter(item => state.copiedShots.has(item))
   body.result = rehearsalMode() ? 'rehearsal-fail' : 'fail'
   body.failedCheck = failedCheck
   if (state.purchasePending) body.purchaseMayBePending = true
@@ -3860,8 +4072,15 @@ function failureRecord (error) {
 async function writeFail (error) {
   if (state.recordWritten || !state.options?.record) return
   try {
-    state.recordPromise = writeRecord(failureRecord(error))
-    await state.recordPromise
+    if (!state.failurePromise) {
+      state.failurePromise = (async () => {
+        await keepFailedShots()
+        if (state.recordWritten) return
+        state.recordPromise = writeRecord(failureRecord(error))
+        await state.recordPromise
+      })()
+    }
+    await state.failurePromise
   } catch (writeError) {
     console.error(`wallet-ui failed: record: ${redact(writeError?.message ?? writeError)}`)
   }
@@ -3980,12 +4199,13 @@ async function forceSignalExit () {
   console.error('wallet-ui: interrupted during cleanup')
   if (state.flow1Started) console.error('wallet-ui: erase the simulator before the next run')
   const pending = await signalChildrenAndWait(activeChildren(), 'SIGKILL', 5_000)
+  await keepFailedShots()
   try { discardFlowOutputs() } catch (error) { cleanupWarning(error) }
   await discardScreenshotStaging()
   warnUnclosedChildren(pending)
-  if (state.purchasePending && !state.recordPromise) {
+  if ((state.purchasePending || state.proofStarted) && !state.recordPromise) {
     discardCopiedShots()
-    await writeFail(new CheckError('interrupted', 'received a second signal during the purchase'))
+    await writeFail(new CheckError('interrupted', 'received a second signal during evidence collection'))
   }
   try { releaseAccountLock() } catch (error) { cleanupWarning(error) }
   try { releaseSimulatorLock() } catch (error) { cleanupWarning(error) }
@@ -4000,6 +4220,7 @@ function installSignalHandlers () {
       return
     }
     state.interrupted = true
+    state.captureWait.abort()
     state.signalExitCode = exitCode
     state.signalPromise = (async () => {
       try {
@@ -4067,7 +4288,10 @@ async function main () {
   }
   state.shotDir = mkdtempSync(join(tmpdir(), 'wallet-ui-shots-'))
   state.runDeadline = Date.now() + (30 + (options.follow ?? 0)) * 60_000
+  // Booking can arrive on the final poll. Leave room for proof reads and their screenshots.
+  if (options.send && !options.reject) state.runDeadline += POST_BOOKING_ALLOWANCE
   if (options.rehearse) {
+    state.proofStarted = true
     state.evidence = {
       rehearsal: true,
       rehearsedTransaction: options.buy ? options.rehearseId : options.rehearseUserOp,
@@ -4172,7 +4396,10 @@ async function main () {
     if (state.purchasePending && (error instanceof UsageError || error instanceof NotRunError || error instanceof AccountLockError)) {
       error = new CheckError('purchase-widget', 'purchase verification stopped after the widget flow started')
     }
-    if (error instanceof UsageError || error instanceof NotRunError) throw error
+    if (error instanceof UsageError || error instanceof NotRunError) {
+      if (!state.proofStarted) throw error
+      error = new CheckError('run', 'proof stopped after confirmation')
+    }
     if (state.evidence.dirty === false) {
       try {
         if (git(['status', '--porcelain']) !== '') state.evidence.dirty = true

@@ -98,7 +98,7 @@
         "if (!explorer) {",
         "const omitFromIbanCheck = part => !/^\\d+$/.test(part) &&",
         "(DIGITS_WITH_UNIT.test(part) || runValues.has(part.toLowerCase()) || matchesRunHex(part, hexValues, { forIbanCheck: true }))",
-        "const remaining = tokens.filter(token => !isShortRunHex(token)).map(token => token.replace(EVIDENCE_PARTS, part => {",
+        "const remaining = tokens.map(token => token.replace(EVIDENCE_PARTS, part => {",
         "if (omitFromIbanCheck(part)) return ''",
         "if (!TRUNCATION.test(part)) return part",
         "return part.split(TRUNCATION).map(piece => omitFromIbanCheck(piece) ? '' : piece).join('…')",
