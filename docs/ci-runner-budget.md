@@ -24,8 +24,10 @@ All automatic checks of one push or one pull request update take at most 10 runn
 | Push to `main` | 150 | 150 |
 
 Every sum is below the budget.
-A push to `develop` also updates the open release pull request, or opens it when there is none.
+A push to `develop` also updates the open release pull request, or opens it when there is none and `develop` has something to release.
 The jobs of that update therefore count toward the push, also where they first wait for an approval.
+When no release pull request is open and `develop` has no commit ahead of `main` or the same content as `main`, the push opens none and starts no check for it.
+The sum of such a push is 150 + 9 = 159 seconds.
 Opening a pull request, reopening it and changing its labels start the same jobs as an update.
 
 ## Seconds per job
