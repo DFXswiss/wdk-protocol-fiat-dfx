@@ -525,6 +525,16 @@ Two reviews are required before Ready. One review is enough only when the pull
 request opener is listed in one_review_authors in the trusted .github/pr-guard.json
 on the default branch. A missing file, a missing key, or an empty list keeps two
 reviews required. An entry that exists only on the pull request head does not count.
+No A38 guard workflow runs here, and no guard sets Ready. Once the approval gate of
+agent.dfx.swiss is switched on for this repository, it publishes the check run
+`agent/approval` on each pull request into `develop`. Until it has posted
+`agent/approval` on such a pull request, the missing check run does not lift the
+review rule: the person who merges checks by hand that Review 1 and Review 2 exist
+for exactly the head to merge, that neither has an open merge blocker, and that the
+light checks of that head are green. Whether a review of a head is a record of the
+platform or a review comment is defined in [Review records](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#review-records)
+of the A38 standard and the document it links. The exception for
+`one_review_authors` above never waives Review 2 for a merge.
 
 ## Support and license
 

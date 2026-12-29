@@ -282,7 +282,7 @@ else
   # Page each query until a short page or total_count is covered. Stop and
   # fail closed when the cap is hit while the last page is still full,
   # before any cancel. head_sha finds pull_request runs. base_sha and the
-  # active pull_request_target statuses find guard runs whose head_sha is
+  # active pull_request_target statuses find pull_request_target runs whose head_sha is
   # the base commit. The PR-number filter still drops other pull requests.
   page_query() {
     local label=$1
