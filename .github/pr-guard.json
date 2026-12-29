@@ -18,7 +18,7 @@
     "Daniel-DFX"
   ],
   "workflow_approval": {
-    "enabled": true,
+    "enabled": false,
     "workflows": [
       ".github/workflows/module-pr.yaml",
       ".github/workflows/pr-review-bot.yml",
@@ -29,14 +29,13 @@
   },
   "lifecycle": {
     "enabled": true,
-    "auto_ready": true,
+    "auto_ready": false,
     "required_workflows": [
       ".github/workflows/module-pr.yaml",
       ".github/workflows/pr-review-bot.yml",
       ".github/workflows/codeql.yml"
     ],
     "ignored_workflows": [
-      ".github/workflows/a38-guard.yml",
       ".github/workflows/ci-on-ready.yaml"
     ],
     "required_checks": {
