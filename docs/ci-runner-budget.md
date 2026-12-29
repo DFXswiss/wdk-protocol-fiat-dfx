@@ -4,10 +4,10 @@ This file states what the automatic checks of this repository cost, per event an
 The rule behind it is rule 7 of the [Pull request quality rules](https://github.com/DFXswiss/agent/blob/develop/docs/a38.md#pull-request-quality-rules) of the A38 standard.
 The [workflow table](ci-workflows.md) names what starts each workflow on each branch, as the workflow files declare it.
 
-GitHub Actions has been switched off in this repository since 18 November 2026, so none of these jobs runs today.
-Every figure below is an estimate.
-All but one come from the last runs before that date; the figure of the Ready notice job, of which no run exists, is the time limit of the job.
-The figures must be measured again once Actions run.
+GitHub Actions was switched off in this repository from 18 November to 29 December 2026.
+Every figure below is still an estimate.
+All but one come from the last runs before 18 November 2026; the figure of the Ready notice job is the time limit of the job.
+The figures are to be replaced by measured ones from runs after 29 December 2026.
 
 ## Budget
 
