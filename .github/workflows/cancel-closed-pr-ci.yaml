@@ -17,7 +17,7 @@ on:
 # No write scope at the workflow level; the job gets what it needs. The rule
 # is "no write token for pull request code": this job runs base-branch code
 # with actions: write, also when a fork pull request is closed, and never
-# checks out or runs the pull request. dfx pr guard is the other such run.
+# checks out or runs the pull request.
 permissions:
   contents: read
 
@@ -28,9 +28,8 @@ jobs:
     permissions:
       actions: write
       contents: read
-    # The longest run so far took 20 s. A cancelled CI run completes and
-    # starts dfx pr guard (workflow_run), which may wait 3 and run 3
-    # minutes: 2 + 3 + 3 = 8, under the 10 minute rule.
+    # The longest run so far took 20 s. It starts no follow-up run: 2
+    # minutes, under the 10 minute rule.
     timeout-minutes: 2
     steps:
       - name: Checkout default branch

@@ -15,9 +15,7 @@
 # takes its CodeQL checks from the push run on the develop commit. Select CodeQL scope
 # (1 minute) and Analyze (2 minutes) make 3 minutes (the longest run so far
 # took 51 s); both languages analyze without a build (build-mode: none).
-# Its completion starts dfx pr guard (workflow_run), which may wait 3
-# minutes behind one guard run and then runs 3: 3 + 3 + 3 = 9, under the
-# 10 minute rule. Make a slow job faster instead of raising the limit.
+# It starts no follow-up run, so 3 minutes stay under the 10 minute rule. Make a slow job faster instead of raising the limit.
 
 name: CodeQL
 
