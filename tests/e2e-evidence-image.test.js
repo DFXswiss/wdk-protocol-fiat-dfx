@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, w
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { crc32, deflateSync } from 'node:zlib'
-import { assertEvidenceImage, purchaseEvidence } from '../e2e/dfx-live-io.mjs'
+import { amountRenderings, assertEvidenceImage, purchaseEvidence } from '../e2e/dfx-live-io.mjs'
 
 const width = 965
 const height = 70
@@ -259,5 +259,17 @@ describe('booking evidence', () => {
 
   test('scanner failure also removes the staged image', async () => {
     await expect(scan({ inspect: () => { throw new Error('scanner unavailable') } })).rejects.toThrow(/scanner failure/)
+  })
+})
+
+describe('wallet screen vocabulary', () => {
+  test('accepts the send form the wallet shows again after a rejected review', async () => {
+    const text = [
+      '10:05', '< Send USDT', 'To', '0x91bedD5b263eAe1D8973846317eF8FCDT73605E6', 'Scan', 'Amount', '10.481234',
+      'USDT Tl = $10.47', 'Available 10.481266 USDT Max', 'Review'
+    ].join('\n')
+    const run = async command => command === 'zbarimg' ? { code: 4, stdout: '' } : { code: 0, stdout: text }
+    const values = ['USDT', 'EUR', 'POL', 'Polygon', '0x91bedD5b263eAe1D8973846317eF8FCD773605E6', ...amountRenderings('10.481234', 6)]
+    await expect(assertEvidenceImage('send-rejected.png', source, values, run, message => { throw new Error(message) })).resolves.toBeUndefined()
   })
 })

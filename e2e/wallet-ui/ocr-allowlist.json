@@ -25,9 +25,9 @@
     "usdt", "view", "wallet", "was", "you"
   ],
   "send-rejected": [
-    "address", "amount", "back", "balance", "cancel", "enter", "estimated",
-    "fee", "max", "network", "paste", "recipient", "review", "send", "to",
-    "tokens", "wallet"
+    "address", "amount", "available", "back", "balance", "cancel", "enter",
+    "estimated", "fee", "max", "network", "paste", "recipient", "review",
+    "scan", "send", "to", "tokens", "wallet"
   ],
   "booking": [
     "amount", "bank", "buy", "completed", "date", "dfx", "details", "eur",
