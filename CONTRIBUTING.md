@@ -28,6 +28,7 @@ The longest chains:
 - A commit of a pull request or a push to `develop`: Module PR CI, Review and CodeQL run side by side and start no follow-up run: 3 minutes.
 - A push to `develop` that opens the release pull request: Auto Release PR waiting (2) and running (2), then Main only from develop (2): 6 minutes.
 - A closed pull request: Cancel leftover CI: 2 minutes.
+- A draft that becomes ready for review: the Ready notice: 5 minutes.
 
 No workflow runs on a comment. A held fork run that a maintainer approves starts at its approval; it is a new run and not part of the chain that created it. No workflow dispatches into another repository.
 
