@@ -1,6 +1,6 @@
 | Workflow | main | develop | Ø mm:ss |
 | --- | --- | --- | ---: |
-| [Module PR CI](../.github/workflows/module-pr.yaml) | PR | PR | — |
+| [Module PR CI](../.github/workflows/module-pr.yaml) | PR | push + PR | — |
 | [PR Review Bot](../.github/workflows/pr-review-bot.yml) | PR | PR | — |
 | [CodeQL](../.github/workflows/codeql.yml) | push + PR | push + PR | — |
 | [Auto Release PR](../.github/workflows/auto-release-pr.yaml) | — | push | — |

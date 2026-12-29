@@ -20,14 +20,14 @@ All automatic checks of one push or one pull request update take at most 10 runn
 | Update of a pull request into `develop` | 180 | 116 + 22 + 42 |
 | Update of a pull request into `develop` with the label `ci:full` | 288 | 116 + 22 + 150 |
 | Update of the release pull request into `main` | 295 | 116 + 22 + 150 + 7 |
-| Push to `develop` | 454 | 150 + 9 + 295 |
+| Push to `develop` | 570 | 116 + 150 + 9 + 295 |
 | Push to `main` | 150 | 150 |
 
 Every sum is below the budget.
 A push to `develop` also updates the open release pull request, or opens it when there is none and `develop` has something to release.
 The jobs of that update therefore count toward the push, also where they first wait for an approval.
 When no release pull request is open and `develop` has no commit ahead of `main` or the same content as `main`, the push opens none and starts no check for it.
-The sum of such a push is 150 + 9 = 159 seconds.
+The sum of such a push is 116 + 150 + 9 = 275 seconds.
 Opening a pull request, reopening it and changing its labels start the same jobs as an update.
 
 ## Seconds per job
@@ -53,6 +53,10 @@ Every figure is an estimate; the last column names its [basis](#basis-of-the-est
 | Update of the release pull request into `main` | `codeql.yml` | Analyze (actions) | 50 | D |
 | Update of the release pull request into `main` | `codeql.yml` | Analyze (javascript-typescript) | 50 | D |
 | Update of the release pull request into `main` | `main-from-develop.yml` | Main only from develop | 7 | E |
+| Push to `develop` | `module-pr.yaml` | Lint | 29 | A |
+| Push to `develop` | `module-pr.yaml` | Types | 29 | A |
+| Push to `develop` | `module-pr.yaml` | Test | 29 | A |
+| Push to `develop` | `module-pr.yaml` | Audit | 29 | A |
 | Push to `develop` | `codeql.yml` | Select CodeQL scope | 50 | D |
 | Push to `develop` | `codeql.yml` | Analyze (actions) | 50 | D |
 | Push to `develop` | `codeql.yml` | Analyze (javascript-typescript) | 50 | D |
