@@ -2377,6 +2377,15 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       expectInteractions([])
     })
 
+    test.each(['buy', 'sell', 'quoteBuy', 'quoteSell'])('%s rejects an invalid trade config before it reads a trade field', async METHOD_NAME => {
+      const { protocol } = setup({ network: 'ethereum' })
+      let reads = 0
+      const options = { ...OPTIONS, config: null, get cryptoAsset () { reads++; throw new Error('read') } }
+      await failure(protocol[METHOD_NAME](options), ValueError, 'config must be a plain object')
+      expect(reads).toBe(0)
+      expectInteractions([])
+    })
+
     test('buy without an account still rejects invalid options first', async () => {
       const { protocol } = setup({ network: 'ethereum' }, {}, new DummyReadOnlyAccount())
       await failure(protocol.buy(null), ValueError, 'options must be a plain object')

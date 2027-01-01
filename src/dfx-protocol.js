@@ -134,9 +134,12 @@ function pickFields (source, fields) {
 
 function tradeOptions (options) {
   plainObject(options, 'options')
-  const copy = pickFields(options, TRADE_FIELDS)
+  // The config is read and validated first, as before, so an invalid config is refused before any
+  // trade field or its getter is read.
   const config = options.config
-  if (config !== undefined) copy.config = pickFields(plainObject(config, 'config'), TRADE_CONFIG_FIELDS)
+  if (config !== undefined) plainObject(config, 'config')
+  const copy = pickFields(options, TRADE_FIELDS)
+  if (config !== undefined) copy.config = pickFields(config, TRADE_CONFIG_FIELDS)
   return copy
 }
 
