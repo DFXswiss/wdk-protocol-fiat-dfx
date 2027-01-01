@@ -97,10 +97,11 @@ Where that text gives a minimum, a median and a maximum, the figure here is the 
   Within one run no job takes longer than the run, so this counts a workflow with several jobs too high rather than too low.
 - CodeQL analyzes on a push, on a pull request into `main` and with the label `ci:full`.
   These cases use the figure of the push, because the median of the pull request runs does not show whether a run analyzed.
-- `package.json` is not in this repository yet, so the jobs of Module PR CI and Review skip the install and the npm checks.
-  They will take longer once the module lands.
-- `Analyze (javascript-typescript)` of CodeQL skips its analysis while the repository has no JavaScript or TypeScript file, also where the event asks for an analysis.
-  It will take longer too once the module brings such files, so its 50 seconds and every sum that includes them are expected to rise.
+- The runs of A to D ran before [pull request #15](https://github.com/DFXswiss/wdk-protocol-fiat-dfx/pull/15) brought the module.
+  `package.json` was not in this repository then, so the jobs of Module PR CI and Review skipped the install and the npm checks.
+  They now install and run them, so the figures of A and B are too low.
+- For the same reason `Analyze (javascript-typescript)` of CodeQL found no JavaScript or TypeScript file and skipped its analysis.
+  It now analyzes the module wherever the event asks for an analysis, so its 50 seconds and every sum that includes them are too low as well.
 
 ## What does not count
 
