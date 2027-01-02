@@ -143,13 +143,12 @@
         {
           "file": "e2e/wallet-ui/starter.patch",
           "anchor": [
-            "+          <WebView",
-            "+            key={requestKey ?? undefined}",
-            "+            source={{ uri: sellUrl }}",
-            "+            style={{ flex: 1 }}",
-            "+          />"
+            "+        <WebView",
+            "+          source={{ uri: sellUrl }}",
+            "+          style={{ flex: 1 }}",
+            "+        />"
           ],
-          "span": 5,
+          "span": 4,
           "style": {
             "kind": "abs",
             "backtick": true

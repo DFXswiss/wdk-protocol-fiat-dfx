@@ -179,10 +179,10 @@ index 0000000..ec636e5
 +}
 diff --git a/src/app/buy/index.tsx b/src/app/buy/index.tsx
 new file mode 100644
-index 0000000..ba919b2
+index 0000000..d346d52
 --- /dev/null
 +++ b/src/app/buy/index.tsx
-@@ -0,0 +1,143 @@
+@@ -0,0 +1,167 @@
 +import React, { useEffect, useRef, useState } from 'react';
 +import { View } from 'react-native';
 +import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -262,19 +262,53 @@ index 0000000..ba919b2
 +    protocolType: 'fiat',
 +    protocolName: 'dfx',
 +  });
-+  // The protocol object can change identity between renders; the request key decides when to ask again.
-+  const dfxRef = useRef(dfx);
-+  dfxRef.current = dfx;
-+  // One request per account, validated parameters and external id. A page or error is shown only
-+  // for the key it was requested for, so a changed key hides the old page in the same render, and a
-+  // late answer of an older request is discarded.
++  // One request per account, validated parameters and external id.
 +  const requestKey = blocked || !wallet.address
 +    ? null
 +    : JSON.stringify([wallet.address, activeIndex, cryptoAsset, fiatAmount, externalId ?? null]);
-+  const [page, setPage] = useState<{ key: string; url: string | null; error: string | null } | null>(null);
++
++  const done = () => {
++    router.dismissTo('/(app)/(tabs)/wallet');
++  };
++
++  // The page is keyed by the request: every change of key, also back to an earlier key, mounts a
++  // fresh page with empty state, so a page or error is shown only for the request that made it.
++  return (
++    <Screen edges={['top', 'bottom']}>
++      <ScreenHeader title="Buy" onBack={done} />
++      <View style={{ flex: 1 }}>
++        {blocked ? (
++          <Text testID="buy-error" variant="body" color="error">{blocked}</Text>
++        ) : requestKey !== null && cryptoAsset !== null && fiatAmount !== null && externalId !== null ? (
++          <BuyPage
++            key={requestKey}
++            dfx={dfx}
++            cryptoAsset={cryptoAsset}
++            fiatAmount={fiatAmount}
++            externalId={externalId}
++          />
++        ) : (
++          <LoadingState message="Opening buy" />
++        )}
++      </View>
++      <Button testID="buy-done" label="Done" onPress={done} />
++    </Screen>
++  );
++}
++
++// Asks once, when it mounts, and discards the answer once it is unmounted.
++function BuyPage({ dfx, cryptoAsset, fiatAmount, externalId }: {
++  dfx: BuyCaller;
++  cryptoAsset: 'USDT' | 'POL';
++  fiatAmount: number;
++  externalId: string | undefined;
++}) {
++  // The protocol object can change identity between renders; the key of the page decides when to ask again.
++  const dfxRef = useRef(dfx);
++  dfxRef.current = dfx;
++  const [page, setPage] = useState<{ url: string | null; error: string | null } | null>(null);
 +
 +  useEffect(() => {
-+    if (requestKey === null || cryptoAsset === null || fiatAmount === null || externalId === null) return;
 +    let current = true;
 +    dfxRef.current.buy({
 +      cryptoAsset,
@@ -286,44 +320,34 @@ index 0000000..ba919b2
 +    }).then((result) => {
 +      if (!current) return;
 +      const url = typeof result?.buyUrl === 'string' ? result.buyUrl : '';
-+      setPage(url ? { key: requestKey, url, error: null } : { key: requestKey, url: null, error: 'Buy returned no URL' });
++      setPage(url ? { url, error: null } : { url: null, error: 'Buy returned no URL' });
 +    }).catch((caught: unknown) => {
 +      if (!current) return;
-+      setPage({ key: requestKey, url: null, error: buyErrorText(caught) });
++      setPage({ url: null, error: buyErrorText(caught) });
 +    });
 +    return () => {
 +      current = false;
 +    };
-+  }, [requestKey]);
++  }, []);
 +
-+  const done = () => {
-+    router.dismissTo('/(app)/(tabs)/wallet');
-+  };
-+
-+  const shownPage = page !== null && page.key === requestKey ? page : null;
-+  const buyUrl = shownPage?.url ?? null;
-+  const shown = blocked ?? shownPage?.error ?? null;
++  const buyUrl = page?.url ?? null;
++  const shown = page?.error ?? null;
 +
 +  return (
-+    <Screen edges={['top', 'bottom']}>
-+      <ScreenHeader title="Buy" onBack={done} />
-+      <View style={{ flex: 1 }}>
-+        {shown ? (
-+          <Text testID="buy-error" variant="body" color="error">{shown}</Text>
-+        ) : null}
-+        {buyUrl ? (
-+          <WebView
-+            key={requestKey ?? undefined}
-+            testID="buy-webview"
-+            source={{ uri: buyUrl }}
-+            style={{ flex: 1 }}
-+          />
-+        ) : !shown ? (
-+          <LoadingState message="Opening buy" />
-+        ) : null}
-+      </View>
-+      <Button testID="buy-done" label="Done" onPress={done} />
-+    </Screen>
++    <>
++      {shown ? (
++        <Text testID="buy-error" variant="body" color="error">{shown}</Text>
++      ) : null}
++      {buyUrl ? (
++        <WebView
++          testID="buy-webview"
++          source={{ uri: buyUrl }}
++          style={{ flex: 1 }}
++        />
++      ) : !shown ? (
++        <LoadingState message="Opening buy" />
++      ) : null}
++    </>
 +  );
 +}
 diff --git a/src/app/sell/_layout.tsx b/src/app/sell/_layout.tsx
@@ -349,10 +373,10 @@ index 0000000..ec2d8fa
 +}
 diff --git a/src/app/sell/index.tsx b/src/app/sell/index.tsx
 new file mode 100644
-index 0000000..df2bccf
+index 0000000..ac865d5
 --- /dev/null
 +++ b/src/app/sell/index.tsx
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,197 @@
 +import React, { useEffect, useRef, useState } from 'react';
 +import { View } from 'react-native';
 +import { useRouter, useLocalSearchParams } from 'expo-router';
@@ -451,26 +475,64 @@ index 0000000..df2bccf
 +    protocolType: 'fiat',
 +    protocolName: 'dfx',
 +  });
-+  // The protocol object can change identity between renders; the request key decides when to ask again.
-+  const dfxRef = useRef(dfx);
-+  dfxRef.current = dfx;
-+  // One request per account and validated parameters. A page or error is shown only for the key it
-+  // was requested for, so a changed key hides the old page in the same render, and a late answer of
-+  // an older request is discarded.
++  // One request per account and validated parameters.
 +  const requestKey = blocked || !wallet.address
 +    ? null
 +    : JSON.stringify([wallet.address, activeIndex, cryptoAsset, cryptoAmount, fiatAmount]);
-+  const [page, setPage] = useState<{ key: string; url: string | null; error: string | null } | null>(null);
++
++  const done = () => {
++    router.dismissTo('/(app)/(tabs)/wallet');
++  };
++
++  // The page is keyed by the request: every change of key, also back to an earlier key, mounts a
++  // fresh page with empty state, so a page or error is shown only for the request that made it.
++  return (
++    <Screen edges={['top', 'bottom']}>
++      <ScreenHeader title="Sell" onBack={done} />
++      <View style={{ flex: 1 }}>
++        {blocked ? (
++          <Text variant="body" color="error">{blocked}</Text>
++        ) : requestKey !== null ? (
++          <SellPage
++            key={requestKey}
++            dfx={dfx}
++            production={production}
++            address={String(wallet.address)}
++            cryptoAsset={cryptoAsset}
++            cryptoAmount={cryptoAmount}
++            fiatAmount={fiatAmount}
++          />
++        ) : (
++          <LoadingState message="Opening sell" />
++        )}
++      </View>
++      <Button testID="sell-done" label="Done" onPress={done} />
++    </Screen>
++  );
++}
++
++// Asks once, when it mounts, and discards the answer once it is unmounted.
++function SellPage({ dfx, production, address, cryptoAsset, cryptoAmount, fiatAmount }: {
++  dfx: SellCaller;
++  production: boolean;
++  address: string;
++  cryptoAsset: string;
++  cryptoAmount: number | null;
++  fiatAmount: number | null;
++}) {
++  // The protocol object can change identity between renders; the key of the page decides when to ask again.
++  const dfxRef = useRef(dfx);
++  dfxRef.current = dfx;
++  const [page, setPage] = useState<{ url: string | null; error: string | null } | null>(null);
 +
 +  useEffect(() => {
-+    if (requestKey === null) return;
 +    let current = true;
 +    // The production run counts the sponsored user operations of this account from here on.
 +    if (production) {
 +      try {
-+        ensureUserOperationCount(String(wallet.address));
++        ensureUserOperationCount(address);
 +      } catch {
-+        setPage({ key: requestKey, url: null, error: 'User operation count unavailable' });
++        setPage({ url: null, error: 'User operation count unavailable' });
 +        return;
 +      }
 +    }
@@ -483,43 +545,33 @@ index 0000000..df2bccf
 +    }).then((result) => {
 +      if (!current) return;
 +      const url = typeof result?.sellUrl === 'string' ? result.sellUrl : '';
-+      setPage(url ? { key: requestKey, url, error: null } : { key: requestKey, url: null, error: 'Sell returned no URL' });
++      setPage(url ? { url, error: null } : { url: null, error: 'Sell returned no URL' });
 +    }).catch((caught: unknown) => {
 +      if (!current) return;
-+      setPage({ key: requestKey, url: null, error: sellErrorText(caught) });
++      setPage({ url: null, error: sellErrorText(caught) });
 +    });
 +    return () => {
 +      current = false;
 +    };
-+  }, [requestKey]);
++  }, []);
 +
-+  const done = () => {
-+    router.dismissTo('/(app)/(tabs)/wallet');
-+  };
-+
-+  const shownPage = page !== null && page.key === requestKey ? page : null;
-+  const sellUrl = shownPage?.url ?? null;
-+  const shown = blocked ?? shownPage?.error ?? null;
++  const sellUrl = page?.url ?? null;
++  const shown = page?.error ?? null;
 +
 +  return (
-+    <Screen edges={['top', 'bottom']}>
-+      <ScreenHeader title="Sell" onBack={done} />
-+      <View style={{ flex: 1 }}>
-+        {shown ? (
-+          <Text variant="body" color="error">{shown}</Text>
-+        ) : null}
-+        {sellUrl ? (
-+          <WebView
-+            key={requestKey ?? undefined}
-+            source={{ uri: sellUrl }}
-+            style={{ flex: 1 }}
-+          />
-+        ) : !shown ? (
-+          <LoadingState message="Opening sell" />
-+        ) : null}
-+      </View>
-+      <Button testID="sell-done" label="Done" onPress={done} />
-+    </Screen>
++    <>
++      {shown ? (
++        <Text variant="body" color="error">{shown}</Text>
++      ) : null}
++      {sellUrl ? (
++        <WebView
++          source={{ uri: sellUrl }}
++          style={{ flex: 1 }}
++        />
++      ) : !shown ? (
++        <LoadingState message="Opening sell" />
++      ) : null}
++    </>
 +  );
 +}
 diff --git a/src/app/send/amount.tsx b/src/app/send/amount.tsx

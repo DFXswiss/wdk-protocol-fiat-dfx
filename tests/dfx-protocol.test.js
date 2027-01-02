@@ -2377,6 +2377,15 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       expectInteractions([])
     })
 
+    test.each(['buy', 'sell', 'quoteBuy', 'quoteSell'])('%s rejects an invalid trade config before it reads a trade field', async METHOD_NAME => {
+      const { protocol } = setup({ network: 'ethereum' })
+      let reads = 0
+      const options = { ...OPTIONS, config: null, get cryptoAsset () { reads++; throw new Error('read') } }
+      await failure(protocol[METHOD_NAME](options), ValueError, 'config must be a plain object')
+      expect(reads).toBe(0)
+      expectInteractions([])
+    })
+
     test('buy without an account still rejects invalid options first', async () => {
       const { protocol } = setup({ network: 'ethereum' }, {}, new DummyReadOnlyAccount())
       await failure(protocol.buy(null), ValueError, 'options must be a plain object')
@@ -2410,6 +2419,23 @@ describe('@dfx.swiss/wdk-protocol-fiat-dfx', () => {
       options.fiatAmount = 1n
       expect(await result).toEqual(EXPECTED_QUOTE)
       expectInteractions([...CATALOG_REQUESTS, BUY_QUOTE_REQUEST])
+    })
+
+    test.each(['buy', 'sell'])('%s checks a non-enumerable delivery address like any other', async METHOD_NAME => {
+      const { protocol } = setup({ network: 'ethereum' })
+      const FIELD = METHOD_NAME === 'buy' ? 'recipient' : 'refundAddress'
+      const options = Object.defineProperty({ ...OPTIONS }, FIELD, { value: 'dummy-different-address', enumerable: false })
+      await failure(protocol[METHOD_NAME](options), ValueError, `${FIELD} must match the account address`)
+      expectInteractions(CATALOG_REQUESTS, [], [[]])
+    })
+
+    test.each(['buy', 'sell'])('%s reads a config getter once and uses that value', async METHOD_NAME => {
+      const { protocol } = setup({ network: 'ethereum' })
+      let reads = 0
+      const options = { ...OPTIONS, get config () { reads++; return { externalTransactionId: `order-${reads}` } } }
+      const EXPECTED_RESULT = widget(METHOD_NAME)
+      expect(await protocol[METHOD_NAME](options)).toEqual({ [`${METHOD_NAME}Url`]: EXPECTED_RESULT[`${METHOD_NAME}Url`] + '&external-transaction-id=order-1' })
+      expect(reads).toBe(1)
     })
   })
 

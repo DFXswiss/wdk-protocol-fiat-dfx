@@ -118,13 +118,28 @@ function plainObject (value, name) {
   return value
 }
 
-// Validates and copies the options and their config once, so a caller that changes its object
-// while the call waits for the catalog cannot mix two trades.
+const TRADE_FIELDS = ['cryptoAsset', 'fiatCurrency', 'fiatAmount', 'cryptoAmount', 'recipient', 'refundAddress']
+const TRADE_CONFIG_FIELDS = ['network', 'externalTransactionId']
+
+// Reads every supported field once, also a non-enumerable one or a getter, and copies it, so a
+// caller that changes its object while the call waits for the catalog cannot mix two trades.
+function pickFields (source, fields) {
+  const copy = {}
+  for (const field of fields) {
+    const value = source[field]
+    if (value !== undefined) copy[field] = value
+  }
+  return copy
+}
+
 function tradeOptions (options) {
   plainObject(options, 'options')
-  if (options.config !== undefined) plainObject(options.config, 'config')
-  const copy = { ...options }
-  if (options.config !== undefined) copy.config = { ...options.config }
+  // The config is read and validated first, as before, so an invalid config is refused before any
+  // trade field or its getter is read.
+  const config = options.config
+  if (config !== undefined) plainObject(config, 'config')
+  const copy = pickFields(options, TRADE_FIELDS)
+  if (config !== undefined) copy.config = pickFields(config, TRADE_CONFIG_FIELDS)
   return copy
 }
 

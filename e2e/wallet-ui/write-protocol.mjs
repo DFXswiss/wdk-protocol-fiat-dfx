@@ -698,6 +698,33 @@ function assertOrder (pairs, rejections, positions) {
   }
 }
 
+// Each rejection is its own observation: no two name the same record file or screenshot folder,
+// share a record time or watch overlapping blocks, so one observation never counts twice.
+function assertDistinctRejections (rejections, sources) {
+  const realPath = (path, label) => {
+    try {
+      return realpathSync(path)
+    } catch {
+      fail('records', `${label} cannot be read`)
+    }
+  }
+  for (let i = 0; i < rejections.length; i++) {
+    for (let j = 0; j < i; j++) {
+      const [left, right] = [rejections[j], rejections[i]]
+      if (realPath(sources[i].record, `${right.label} record`) === realPath(sources[j].record, `${left.label} record`)) {
+        fail('order', `${right.label} repeats the record of ${left.label}`)
+      }
+      if (realPath(sources[i].screenshots, `${right.label} screenshots`) === realPath(sources[j].screenshots, `${left.label} screenshots`)) {
+        fail('order', `${right.label} repeats the screenshots of ${left.label}`)
+      }
+      if (right.date === left.date) fail('order', `${right.label} has the same record time as ${left.label}`)
+      if (right.observation.fromBlock <= left.observation.toBlock && left.observation.fromBlock <= right.observation.toBlock) {
+        fail('order', `${right.label} observes blocks that ${left.label} observes`)
+      }
+    }
+  }
+}
+
 function explorerName (hash) {
   return `explorer-${hash.slice(2, 12)}.png`
 }
@@ -1245,6 +1272,7 @@ async function main () {
     const label = `rejection ${index + 1}`
     return withSource(assertRejection(readRecord(item.record, label), label), item.screenshots, `ablehnung-${index + 1}`)
   })
+  assertDistinctRejections(rejections, options.rejections)
   const legs = [...pairs.flatMap(pair => [pair.purchase, pair.sale]), ...rejections]
   assertShared(legs)
   const head = legs[0].moduleHead
