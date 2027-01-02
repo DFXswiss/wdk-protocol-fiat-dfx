@@ -1,6 +1,7 @@
-# Ready is not a CI switch. Drafts already run PR CI. After a fresh A38
-# enforce pass, dfx pr guard approves held fork runs. This workflow must
-# not dispatch suites, add labels, or convert the pull request back to draft.
+# Ready is not a CI switch. Drafts already run PR CI. Until the approval gate
+# of agent.dfx.swiss releases held fork runs, a maintainer with write access
+# approves them; no guard workflow runs here. This workflow must not dispatch
+# suites, add labels, or convert the pull request back to draft.
 
 name: Ready is not a CI switch
 
@@ -21,4 +22,4 @@ jobs:
         run: |
           echo "Ready is not a CI switch."
           echo "Drafts already run PR CI."
-          echo "dfx pr guard approves held fork runs after an A38 enforce pass."
+          echo "Until the approval gate of agent.dfx.swiss releases held fork runs, a maintainer with write access approves them; no guard workflow runs here."

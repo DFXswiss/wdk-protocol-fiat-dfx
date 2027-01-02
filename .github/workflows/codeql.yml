@@ -5,6 +5,17 @@
 # because a skipped required check counts as passing.
 # JavaScript and TypeScript analysis starts when those sources exist.
 # Ready does not dispatch this workflow.
+#
+# GitHub-hosted runners only. A new commit cancels the older run of the same
+# pull request. Every push run has a concurrency group of its own (keyed by
+# its run ID, not by the commit), so it neither waits nor is cancelled, also
+# when develop and main get the same commit: the release pull request from develop to main is
+# opened with GITHUB_TOKEN; GitHub creates no pull_request_target run for it,
+# and its pull_request runs wait for the approval of a person. It therefore
+# takes its CodeQL checks from the push run on the develop commit. Select CodeQL scope
+# (1 minute) and Analyze (2 minutes) make 3 minutes (the longest run so far
+# took 51 s); both languages analyze without a build (build-mode: none).
+# It starts no follow-up run, so 3 minutes stay under the 10 minute rule. Make a slow job faster instead of raising the limit.
 
 name: CodeQL
 
@@ -29,14 +40,14 @@ permissions:
   contents: read
 
 concurrency:
-  group: codeql-${{ github.event.pull_request.number || inputs.pr_number || github.ref }}
-  cancel-in-progress: true
+  group: codeql-${{ github.event_name == 'push' && format('push-{0}', github.run_id) || github.event.pull_request.number || inputs.pr_number || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
 
 jobs:
   prepare:
     name: Select CodeQL scope
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 1
     outputs:
       analyze: ${{ steps.scope.outputs.analyze }}
     steps:
@@ -58,7 +69,7 @@ jobs:
     name: Analyze (${{ matrix.language }})
     needs: prepare
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 2
     permissions:
       security-events: write
       packages: read
@@ -77,7 +88,7 @@ jobs:
 
       - name: Checkout repository
         if: needs.prepare.outputs.analyze == 'true'
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -99,13 +110,13 @@ jobs:
 
       - name: Initialize CodeQL
         if: needs.prepare.outputs.analyze == 'true' && steps.sources.outputs.run == 'true'
-        uses: github/codeql-action/init@v4
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: ${{ matrix.language }}
           build-mode: none
 
       - name: Perform CodeQL Analysis
         if: needs.prepare.outputs.analyze == 'true' && steps.sources.outputs.run == 'true'
-        uses: github/codeql-action/analyze@v4
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           category: "/language:${{ matrix.language }}"

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Print GitHub Actions outputs: module=true when this head has the package.
+# The workflow passes the base branch as MODULE_BASE_REF on every event.
 # Exit 1 when the base ref is missing, when that ref cannot be fetched,
 # or when the head drops a package.json that the base still has.
 # Exit 0 with module=false when neither side has a package yet.
 set -euo pipefail
 
-base_ref="${GITHUB_BASE_REF:-}"
+base_ref="${MODULE_BASE_REF:-}"
 if [ -z "$base_ref" ]; then
   echo "::error::Base ref is missing. A manual run must pass base_ref." >&2
   exit 1

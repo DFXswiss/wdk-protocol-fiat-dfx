@@ -1,0 +1,29 @@
+appId: io.tether.wdk.starter.reactnative
+---
+# Part 2 enters the clipboard address the runner matched against the DFX API.
+# DEP_HEAD and DEP_TAIL are the ends shown in the review screen.
+# This flow stops on the review screen. It never taps send-confirm: the runner scans
+# send-review before it starts sell-2-send.yaml, which taps send-confirm once.
+- tapOn:
+    id: "send-entry"
+- tapOn:
+    id: "${ASSET_TESTID}"
+- tapOn:
+    id: "send-recipient"
+- inputText: "${DEP_ADDRESS}"
+- tapOn:
+    id: "send-amount"
+- inputText: "${AMOUNT_TEXT}"
+# The title is above the keyboard and dismisses it before Review.
+- tapOn: "Send ${SYMBOL}"
+- tapOn:
+    id: "send-continue"
+- extendedWaitUntil:
+    visible:
+      id: "send-confirm"
+    timeout: 60000
+- assertVisible: "${REVIEW_AMOUNT}"
+# The runner sets NETWORK_TEXT (Sepolia: Ethereum \(Sepolia\), production: Polygon).
+- assertVisible: "${NETWORK_TEXT}"
+- assertVisible: "${DEP_HEAD}\\.\\.\\.${DEP_TAIL}"
+- takeScreenshot: send-review
